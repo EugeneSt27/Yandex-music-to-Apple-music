@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "yandex_music_transfer"
+version = "0.1.0"
+description = "Provider-independent music library migration"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27,<1",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.5,<3",
+    "typer>=0.12,<1",
+    "keyring>=25,<26",
+    "truststore>=0.10,<1",
+]
+
+[project.optional-dependencies]
+yandex = ["yandex-music[async]>=3.2.2,<4"]
+
+[project.scripts]
+yandex_music_transfer = "music_transfer.cli:app"
+y2a = "music_transfer.cli:app"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.9,<1"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/music_transfer"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

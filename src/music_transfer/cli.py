@@ -1,0 +1,108 @@
+import asyncio
+from pathlib import Path
+
+import truststore
+import typer
+
+from music_transfer.config import Settings
+from music_transfer.errors import TransferError
+from music_transfer.pipeline.export import save_snapshot
+from music_transfer.providers.yandex.adapter import YandexSource
+from music_transfer.storage.credentials import load_token, save_token
+
+# Application entry point: use system roots, including configured corporate CAs.
+truststore.inject_into_ssl()
+
+app = typer.Typer(
+    no_args_is_help=True,
+    pretty_exceptions_enable=False,
+    help="Экспорт медиатеки Яндекса. Apple web-интеграция в разработке.",
+)
+
+
+@app.command()
+def providers() -> None:
+    """Show planned integrations, not verified API capabilities."""
+    typer.echo("yandex: экспорт реализован; проверка на аккаунте требуется")
+    typer.echo("apple: destination adapter - planned")
+    typer.echo("spotify: future source/destination adapter")
+
+
+@app.command()
+def probe_yandex() -> None:
+    """Прочитать коллекцию и показать количества без сохранения снимка."""
+    snapshot = read_yandex()
+    typer.echo(
+        f"Треки: {len(snapshot.liked_tracks)}, плейлисты: {len(snapshot.playlists)}, "
+        f"артисты: {len(snapshot.favorite_artists)}, альбомы: {len(snapshot.liked_albums)}"
+    )
+
+
+def read_yandex():
+    try:
+        settings = Settings()
+        token = (
+            settings.yandex_token.get_secret_value()
+            if settings.yandex_token
+            else load_token("yandex")
+        )
+        if not token:
+            raise TransferError("Сначала выполните auth-yandex.")
+        return asyncio.run(YandexSource(token).export_snapshot())
+    except TransferError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def auth_yandex() -> None:
+    """Войти через страницу Яндекса; токен сохраняется в системном хранилище."""
+    typer.echo(
+        "Если для вашего аккаунта нужен VPN с выходом в России, включите его до входа. "
+        "Он должен охватывать браузер и это приложение; сохраняйте соединение до завершения."
+    )
+    try:
+        from yandex_music import Client
+
+        def on_code(code):
+            typer.echo(f"Откройте {code.verification_url} и введите код {code.user_code}")
+            typer.echo(
+                f"Код действует не более {code.expires_in} секунд. "
+                "Используйте только код текущей попытки."
+            )
+
+        token = Client().device_auth(on_code=on_code)
+        save_token("yandex", token.access_token)
+        typer.echo("Вход сохранён. Токен не выводится.")
+    except TransferError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+    except Exception:  # noqa: BLE001 - SDK errors may contain authentication secrets.
+        typer.echo(
+            "Вход не завершён. Проверьте VPN и соединение, затем запустите auth-yandex "
+            "для получения нового кода. Код этой попытки больше не используйте.",
+            err=True,
+        )
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def export_yandex(output: Path | None = None) -> None:
+    """Сохранить полный снимок коллекции в JSON."""
+    snapshot = read_yandex()
+    path = output or Settings().data_dir / (
+        "yandex-" + snapshot.captured_at.strftime("%Y%m%d-%H%M%S-%f") + ".json"
+    )
+    try:
+        save_snapshot(snapshot, path)
+    except OSError:
+        typer.echo("Не удалось сохранить снимок. Проверьте путь и свободное место.", err=True)
+        raise typer.Exit(1) from None
+    typer.echo(f"Снимок сохранён: {path.resolve()}")
+
+
+@app.command()
+def probe_apple() -> None:
+    """Reserved for a read-only authorization probe."""
+    typer.echo("Not implemented: Apple adapter is the next step.", err=True)
+    raise typer.Exit(2)
