@@ -123,3 +123,29 @@ def probe(credentials: AppleWebCredentials) -> AppleProbe:
         raise TransferError(
             "Не удалось проверить Apple Music. Выполните auth-apple заново и проверьте соединение."
         ) from None
+
+
+def search_songs(credentials: AppleWebCredentials, storefront: str, term: str) -> list[dict[str, object]]:
+    """Read catalog candidates only; network failures are never empty results."""
+    try:
+        with httpx.Client(headers=credentials.headers(), timeout=20.0) as client:
+            response = client.get(
+                f"{AMP_API}/v1/catalog/{storefront}/search",
+                params={"term": term, "types": "songs", "limit": 5},
+            )
+            response.raise_for_status()
+            values = response.json().get("results", {}).get("songs", {}).get("data", [])
+    except httpx.HTTPStatusError as error:
+        raise TransferError(f"Apple Music вернул HTTP {error.response.status_code} при поиске.") from None
+    except (httpx.HTTPError, TypeError, ValueError):
+        raise TransferError("Ошибка сети или ответа Apple Music при поиске.") from None
+    return [
+        {
+            "id": value["id"],
+            "title": value["attributes"].get("name"),
+            "artist": value["attributes"].get("artistName"),
+            "duration_ms": value["attributes"].get("durationInMillis"),
+            "url": value["attributes"].get("url"),
+        }
+        for value in values
+    ]
