@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -17,6 +18,7 @@ from music_transfer.errors import TransferError
 from music_transfer.storage.credentials import load_token, save_token
 
 AMP_API = "https://amp-api.music.apple.com"
+WEB_API_HOSTS = frozenset({"amp-api.music.apple.com", "amp-api-edge.media.apple.com"})
 KEYRING_NAME = "apple-web-credentials"
 
 
@@ -83,24 +85,32 @@ async def authenticate(profile_dir: Path) -> None:
             raise TransferError(
                 "Не удалось открыть Google Chrome для Apple Music. Проверьте установку Chrome."
             ) from None
-        page = context.pages[0] if context.pages else await context.new_page()
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
 
-        def remember_request(request: Any) -> None:
-            nonlocal captured
-            if request.url.startswith(AMP_API):
-                credentials = credentials_from_headers(request.headers)
-                if credentials:
-                    captured = credentials
+            async def remember_request(request: Any) -> None:
+                nonlocal captured
+                if urlparse(request.url).hostname in WEB_API_HOSTS:
+                    # Playwright's `headers` property omits security-sensitive headers.
+                    # `all_headers()` is required for Authorization and Media-User-Token.
+                    try:
+                        headers = await request.all_headers()
+                    except PlaywrightError:
+                        return
+                    credentials = credentials_from_headers(headers)
+                    if credentials:
+                        captured = credentials
 
-        page.on("request", remember_request)
-        await page.goto("https://music.apple.com")
-        # The user completes sign-in in Chrome.  No password, code, or terminal
-        # input is requested; a successful web-player API request is the signal.
-        for _ in range(600):
-            if captured:
-                break
-            await asyncio.sleep(1)
-        await context.close()
+            # Sign-in may open a second page; listen on the whole browser context.
+            context.on("request", remember_request)
+            await page.goto("https://music.apple.com", wait_until="domcontentloaded")
+            # The user completes sign-in in Chrome. A web-player API request is the signal.
+            for _ in range(600):
+                if captured:
+                    break
+                await asyncio.sleep(1)
+        finally:
+            await context.close()
     if not captured:
         raise TransferError(
             "Apple web-сессия не получена. Убедитесь, что вход завершён и библиотека открывается, затем повторите auth-apple."
@@ -131,7 +141,7 @@ def search_songs(credentials: AppleWebCredentials, storefront: str, term: str) -
         with httpx.Client(headers=credentials.headers(), timeout=20.0) as client:
             response = client.get(
                 f"{AMP_API}/v1/catalog/{storefront}/search",
-                params={"term": term, "types": "songs", "limit": 5},
+                params={"term": term, "types": "songs", "limit": 10},
             )
             response.raise_for_status()
             values = response.json().get("results", {}).get("songs", {}).get("data", [])
@@ -144,8 +154,102 @@ def search_songs(credentials: AppleWebCredentials, storefront: str, term: str) -
             "id": value["id"],
             "title": value["attributes"].get("name"),
             "artist": value["attributes"].get("artistName"),
+            "album": value["attributes"].get("albumName"),
             "duration_ms": value["attributes"].get("durationInMillis"),
+            "isrc": value["attributes"].get("isrc"),
             "url": value["attributes"].get("url"),
         }
         for value in values
     ]
+
+
+def lookup_songs(
+    credentials: AppleWebCredentials, storefront: str, ids: list[str]
+) -> list[dict[str, object]]:
+    """Confirm iTunes candidate IDs in the subscriber's Apple Music storefront."""
+    if not ids:
+        return []
+    found: list[dict[str, object]] = []
+    try:
+        with httpx.Client(headers=credentials.headers(), timeout=20.0) as client:
+            for start in range(0, len(ids), 300):
+                response = client.get(
+                    f"{AMP_API}/v1/catalog/{storefront}/songs",
+                    params={"ids": ",".join(ids[start : start + 300])},
+                )
+                response.raise_for_status()
+                values = response.json()["data"]
+                found.extend(
+                    {
+                        "id": value["id"],
+                        "title": value["attributes"].get("name"),
+                        "artist": value["attributes"].get("artistName"),
+                        "album": value["attributes"].get("albumName"),
+                        "duration_ms": value["attributes"].get("durationInMillis"),
+                        "isrc": value["attributes"].get("isrc"),
+                        "url": value["attributes"].get("url"),
+                    }
+                    for value in values
+                )
+    except httpx.HTTPStatusError as error:
+        raise TransferError(
+            f"Apple Music вернул HTTP {error.response.status_code} при проверке ID; "
+            "поиск можно продолжить позже."
+        ) from None
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        raise TransferError("Ошибка сети или ответа Apple Music при проверке ID.") from None
+    return found
+
+
+def add_songs_to_library(credentials: AppleWebCredentials, ids: list[str]) -> None:
+    """Submit catalog song IDs to the user's library without retrying an uncertain POST."""
+    if not ids:
+        return
+    try:
+        with httpx.Client(headers=credentials.headers(), timeout=30.0) as client:
+            response = client.post(f"{AMP_API}/v1/me/library", params={"ids[songs]": ",".join(ids)})
+            response.raise_for_status()
+            if response.status_code != 202:
+                raise TransferError(
+                    f"Apple Music вернул неожиданный HTTP {response.status_code} при добавлении."
+                )
+    except httpx.HTTPStatusError as error:
+        raise TransferError(
+            f"Apple Music вернул HTTP {error.response.status_code} при добавлении."
+        ) from None
+    except httpx.HTTPError:
+        raise TransferError("Связь с Apple Music прервалась при добавлении; исход неизвестен.") from None
+
+
+def library_catalog_ids(credentials: AppleWebCredentials) -> set[str]:
+    """List the library for confirmation; an incomplete listing is an error."""
+    ids: set[str] = set()
+    next_path: str | None = "/v1/me/library/songs?limit=100"
+    seen: set[str] = set()
+    try:
+        with httpx.Client(headers=credentials.headers(), timeout=30.0) as client:
+            while next_path:
+                if not next_path.startswith("/v1/me/library/songs?") or next_path in seen:
+                    raise TransferError("Apple Music вернул некорректную страницу библиотеки.")
+                seen.add(next_path)
+                response = client.get(f"{AMP_API}{next_path}")
+                response.raise_for_status()
+                payload = response.json()
+                songs = payload["data"]
+                if not isinstance(songs, list):
+                    raise TypeError("invalid library songs")
+                for song in songs:
+                    attributes = song.get("attributes", {})
+                    catalog_id = attributes.get("playParams", {}).get("catalogId")
+                    if catalog_id:
+                        ids.add(str(catalog_id))
+                next_path = payload.get("next")
+    except TransferError:
+        raise
+    except httpx.HTTPStatusError as error:
+        raise TransferError(
+            f"Apple Music вернул HTTP {error.response.status_code} при проверке библиотеки."
+        ) from None
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
+        raise TransferError("Не удалось полностью прочитать библиотеку Apple Music.") from None
+    return ids

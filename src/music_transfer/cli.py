@@ -1,12 +1,22 @@
 import asyncio
 from pathlib import Path
+from typing import Annotated
 
 import truststore
 import typer
 
 from music_transfer.config import Settings
 from music_transfer.errors import TransferError
-from music_transfer.pipeline.export import save_snapshot
+from music_transfer.pipeline.export import load_snapshot, save_snapshot
+from music_transfer.pipeline.importing import run_transfer
+from music_transfer.pipeline.pilot import (
+    run_pilot,
+    save_report,
+    save_report_markdown,
+    select_playlist,
+)
+from music_transfer.pipeline.recovery import run_recovery
+from music_transfer.pipeline.sample import QUOTAS, select_sample
 from music_transfer.providers.apple.web import authenticate, load_credentials, probe
 from music_transfer.providers.yandex.adapter import YandexSource
 from music_transfer.storage.credentials import load_token, save_token
@@ -17,7 +27,7 @@ truststore.inject_into_ssl()
 app = typer.Typer(
     no_args_is_help=True,
     pretty_exceptions_enable=False,
-    help="Экспорт медиатеки Яндекса. Apple web-интеграция в разработке.",
+    help="Перенос песен из Яндекс Музыки в Apple Music.",
 )
 
 
@@ -25,7 +35,7 @@ app = typer.Typer(
 def providers() -> None:
     """Show planned integrations, not verified API capabilities."""
     typer.echo("yandex: экспорт реализован; проверка на аккаунте требуется")
-    typer.echo("apple: destination adapter - planned")
+    typer.echo("apple: перенос любимых песен реализован через web-сессию")
     typer.echo("spotify: future source/destination adapter")
 
 
@@ -56,6 +66,7 @@ def read_yandex():
         )
         if not token:
             raise TransferError("Сначала выполните auth-yandex.")
+
         def progress(stage: str, completed: int, total: int | None) -> None:
             suffix = f"{completed}/{total}" if total is not None else str(completed)
             typer.echo(f"{stage}: {suffix}")
@@ -135,5 +146,194 @@ def probe_apple() -> None:
         result = probe(credentials)
         typer.echo(f"Apple Music: storefront {result.storefront}; доступ к библиотеке подтверждён.")
     except TransferError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def match_playlist(
+    snapshot: Annotated[
+        Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
+    ] = None,
+    playlist_id: Annotated[
+        str | None, typer.Option(help="ID плейлиста; по умолчанию короткий собственный.")
+    ] = None,
+    limit: Annotated[int, typer.Option(min=1, max=100, help="Число первых позиций.")] = 10,
+) -> None:
+    """Проверить совпадения без изменения медиатеки Apple Music."""
+    try:
+        data_dir = Settings().data_dir
+        if snapshot is None:
+            snapshots = list(data_dir.glob("yandex-*.json"))
+            if not snapshots:
+                raise TransferError("Снимок Яндекса не найден; выполните export-yandex.")
+            snapshot = max(snapshots, key=lambda path: path.stat().st_mtime)
+        source = load_snapshot(snapshot)
+        playlist = select_playlist(source, playlist_id)
+        credentials = load_credentials()
+        if not credentials:
+            raise TransferError("Сначала выполните auth-apple.")
+        typer.echo(f"Проверка плейлиста «{playlist.name}»: до {limit} позиций.")
+        report = run_pilot(source, playlist, credentials, data_dir / "search-cache.sqlite", limit)
+        report_path = data_dir / "match-pilot.json"
+        save_report(report, report_path)
+        markdown_path = report_path.with_suffix(".md")
+        save_report_markdown(report, markdown_path)
+        typer.echo(
+            f"Готово за {report['elapsed_seconds']} с: {report['statuses']}. "
+            f"iTunes запросов: {report['itunes_calls']}; кэш: {report['cache_hits']}; "
+            f"Apple проверки: {report['apple_lookup_calls']}; "
+            f"Apple поиск: {report['apple_search_calls']}."
+        )
+        typer.echo(f"Отчёт: {report_path.resolve()}")
+        typer.echo(f"Для просмотра: {markdown_path.resolve()}")
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def match_sample(
+    snapshot: Annotated[
+        Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
+    ] = None,
+) -> None:
+    """Проверить смешанную диагностическую выборку из 40 треков без записи в Apple."""
+    try:
+        data_dir = Settings().data_dir
+        if snapshot is None:
+            snapshots = list(data_dir.glob("yandex-*.json"))
+            if not snapshots:
+                raise TransferError("Снимок Яндекса не найден; выполните export-yandex.")
+            snapshot = max(snapshots, key=lambda path: path.stat().st_mtime)
+        source = load_snapshot(snapshot)
+        selection = select_sample(source)
+        credentials = load_credentials()
+        if not credentials:
+            raise TransferError("Сначала выполните auth-apple.")
+        typer.echo("Проверка смешанной выборки: 40 треков, без изменений в Apple Music.")
+
+        def progress(completed: int, total: int) -> None:
+            if completed % 5 == 0 or completed == total:
+                typer.echo(f"Кандидаты iTunes: {completed}/{total}")
+
+        report = run_pilot(
+            source,
+            selection.playlist,
+            credentials,
+            data_dir / "search-cache.sqlite",
+            40,
+            progress,
+        )
+        report["sample_groups"] = selection.groups
+        report["sample_quotas"] = QUOTAS
+        report_path = data_dir / "match-sample.json"
+        save_report(report, report_path)
+        markdown_path = report_path.with_suffix(".md")
+        save_report_markdown(report, markdown_path)
+        typer.echo(
+            f"Готово за {report['elapsed_seconds']} с: {report['statuses']}. "
+            f"iTunes запросов: {report['itunes_calls']}; кэш: {report['cache_hits']}; "
+            f"Apple проверки: {report['apple_lookup_calls']}."
+        )
+        typer.echo(f"Отчёт: {report_path.resolve()}")
+        typer.echo(f"Для просмотра: {markdown_path.resolve()}")
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def transfer_songs(
+    snapshot: Annotated[
+        Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
+    ] = None,
+    limit: Annotated[
+        int | None, typer.Option(min=1, help="Для пробного запуска: число любимых песен.")
+    ] = None,
+) -> None:
+    """Перенести любимые песни; пропуски и ошибки записать в CSV."""
+    try:
+        data_dir = Settings().data_dir
+        if snapshot is None:
+            snapshots = list(data_dir.glob("yandex-*.json"))
+            if not snapshots:
+                raise TransferError("Снимок Яндекса не найден; выполните export-yandex.")
+            snapshot = max(snapshots, key=lambda path: path.stat().st_mtime)
+        snapshot_bytes = snapshot.read_bytes()
+        source = load_snapshot(snapshot)
+        credentials = load_credentials()
+        if not credentials:
+            raise TransferError("Сначала выполните auth-apple.")
+        typer.echo(f"Перенос любимых песен: {len(source.liked_tracks)} в снимке.")
+
+        def progress(completed: int, total: int, counts) -> None:
+            typer.echo(
+                f"Обработано {completed}/{total}; подтверждено: {counts['added']}; "
+                f"принято Apple, ожидает проверки: {counts['submitted']}; "
+                f"без совпадения/с ошибкой: {counts['unresolved'] + counts['ambiguous'] + counts['search_error'] + counts['lookup_error'] + counts['uncertain']}"
+            )
+
+        output, counts, verification_error = run_transfer(
+            source,
+            snapshot_bytes,
+            credentials,
+            data_dir,
+            limit,
+            progress,
+            lambda completed, total: typer.echo(f"Поиск совпадений: {completed}/{total}"),
+        )
+        typer.echo(f"Подтверждено в Apple Music: {counts['added']}.")
+        typer.echo(f"Не добавлено или не подтверждено: {output.resolve()}")
+        if verification_error:
+            typer.echo(f"Проверка библиотеки не завершилась: {verification_error}", err=True)
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        typer.echo("Повторите ту же команду: сохранённый прогресс будет использован.", err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def retry_missing(
+    missed: Annotated[Path, typer.Option(help="CSV из предыдущего переноса.")],
+    snapshot: Annotated[
+        Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
+    ] = None,
+    limit: Annotated[
+        int | None, typer.Option(min=1, help="Проверить только первые N нерешённых треков.")
+    ] = None,
+) -> None:
+    """Повторно поискать пропущенные песни без добавления в Apple Music."""
+    try:
+        data_dir = Settings().data_dir
+        if snapshot is None:
+            snapshots = list(data_dir.glob("yandex-*.json"))
+            if not snapshots:
+                raise TransferError("Снимок Яндекса не найден; выполните export-yandex.")
+            snapshot = max(snapshots, key=lambda path: path.stat().st_mtime)
+        source = load_snapshot(snapshot)
+        credentials = load_credentials()
+        if not credentials:
+            raise TransferError("Сначала выполните auth-apple в интерактивном PowerShell.")
+        output = data_dir / f"recovery-candidates-{missed.stem.removeprefix('not-added-')}.csv"
+
+        def progress(completed, total, counts) -> None:
+            typer.echo(
+                f"Повторно проверено {completed}/{total}; уверенных: {counts['found']}; "
+                f"спорных: {counts['ambiguous']}; без совпадения: {counts['unresolved']}"
+            )
+
+        output, counts = run_recovery(
+            source,
+            missed,
+            credentials,
+            data_dir / "search-cache.sqlite",
+            output,
+            limit,
+            progress,
+        )
+        typer.echo(f"Кандидаты: {output.resolve()}")
+        typer.echo(f"Итог: {dict(counts)}. Библиотека Apple Music не изменена.")
+    except (TransferError, OSError, ValueError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None

@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from dataclasses import asdict, dataclass
+from difflib import SequenceMatcher
 
 from music_transfer.models import Track
 
@@ -10,6 +11,77 @@ from music_transfer.models import Track
 def normalized(value: str | None) -> str:
     value = unicodedata.normalize("NFKC", value or "").casefold()
     return re.sub(r"[^\w]+", " ", value).strip()
+
+
+def latin_key(value: str | None) -> str:
+    value = unicodedata.normalize("NFKD", value or "").casefold()
+    value = "".join(character for character in value if not unicodedata.combining(character))
+    return normalized(value).translate(CYRILLIC_TO_LATIN)
+
+
+CYRILLIC_TO_LATIN = str.maketrans(
+    {
+        "а": "a",
+        "б": "b",
+        "в": "v",
+        "г": "g",
+        "д": "d",
+        "е": "e",
+        "ё": "yo",
+        "ж": "zh",
+        "з": "z",
+        "и": "i",
+        "й": "y",
+        "к": "k",
+        "л": "l",
+        "м": "m",
+        "н": "n",
+        "о": "o",
+        "п": "p",
+        "р": "r",
+        "с": "s",
+        "т": "t",
+        "у": "u",
+        "ф": "f",
+        "х": "kh",
+        "ц": "ts",
+        "ч": "ch",
+        "ш": "sh",
+        "щ": "shch",
+        "ъ": "",
+        "ы": "y",
+        "ь": "",
+        "э": "e",
+        "ю": "yu",
+        "я": "ya",
+    }
+)
+
+
+def artist_key(value: str) -> str:
+    return re.sub(r"^(gruppa|the)\s+", "", latin_key(value))
+
+
+def version_requires_confirmation(version: str | None) -> bool:
+    return bool(version and not re.match(r"^из (фильма|сериала)\b", normalized(version)))
+
+
+def artist_score(source: str, destination: str) -> tuple[int, str] | None:
+    if normalized(source) == normalized(destination):
+        return 35, "artist matches"
+    left, right = artist_key(source), artist_key(destination)
+    if left == right:
+        return 35, "artist transliteration matches"
+    if (
+        len(left) >= 4
+        and len(right) >= 4
+        and left[0] == right[0]
+        and len(left.split()) == len(right.split())
+        and abs(len(left) - len(right)) <= 2
+        and SequenceMatcher(None, left, right).ratio() >= 0.85
+    ):
+        return 25, "artist transliteration is close"
+    return None
 
 
 @dataclass(frozen=True)
@@ -38,24 +110,77 @@ class MatchDecision:
 
 
 def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecision:
-    candidates = sorted((_score(track, value) for value in raw_candidates), key=lambda item: -item.score)
+    candidates = sorted(
+        (_score(track, value) for value in raw_candidates), key=lambda item: -item.score
+    )
     source = {
         "id": track.ref.id,
         "title": track.title,
         "artists": [artist.name for artist in track.artists],
+        "album": track.album_title,
         "duration_ms": track.duration_ms,
         "isrc": track.isrc,
+        "version": track.version,
         "is_user_uploaded": track.is_user_uploaded,
     }
     if not candidates:
         status = "not_found" if not track.is_user_uploaded else "unsupported"
-        reason = "No catalog candidates returned" if status == "not_found" else "User upload has no catalog candidate"
+        reason = (
+            "No catalog candidates returned"
+            if status == "not_found"
+            else "User upload has no catalog candidate"
+        )
         return MatchDecision(source, status, reason, None, [])
     best = candidates[0]
-    runner_up = candidates[1] if len(candidates) > 1 else None
-    if best.score >= 85 and (runner_up is None or best.score - runner_up.score >= 10):
+    runner_up = next(
+        (
+            candidate
+            for candidate in candidates[1:]
+            if not (
+                best.isrc and candidate.isrc and best.isrc.casefold() == candidate.isrc.casefold()
+            )
+        ),
+        None,
+    )
+    has_identity_evidence = any(
+        reason in best.reasons
+        for reason in (
+            "artist matches",
+            "artist transliteration matches",
+            "artist transliteration is close",
+            "credited artists match",
+            "album matches",
+            "ISRC matches",
+        )
+    )
+    if best.score < 60 or not has_identity_evidence:
+        return MatchDecision(
+            source, "unresolved", "No plausible catalog candidate", None, candidates
+        )
+    if best.score < 85 or (runner_up is not None and best.score - runner_up.score < 10):
+        return MatchDecision(
+            source, "ambiguous", "No unique high-confidence candidate", None, candidates
+        )
+    duration_mismatch = (
+        track.duration_ms is not None
+        and best.duration_ms is not None
+        and abs(track.duration_ms - best.duration_ms) > 15_000
+        and not (track.isrc and best.isrc and track.isrc.casefold() == best.isrc.casefold())
+    )
+    version_mismatch = bool(
+        version_requires_confirmation(track.version)
+        and latin_key(track.version) not in latin_key(f"{best.title} {best.artist}")
+    )
+    if not duration_mismatch and not version_mismatch:
         return MatchDecision(source, "found", "High-confidence metadata match", best, candidates)
-    return MatchDecision(source, "ambiguous", "No unique high-confidence candidate", None, candidates)
+    reason = (
+        "Duration differs by over 15 seconds"
+        if duration_mismatch
+        else "Source version is not confirmed"
+        if version_mismatch
+        else "No unique high-confidence candidate"
+    )
+    return MatchDecision(source, "ambiguous", reason, None, candidates)
 
 
 def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
@@ -65,18 +190,64 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
     isrc = value.get("isrc")
     reasons: list[str] = []
     score = 0
+    source_artists = track.ugc_artist_name or " ".join(artist.name for artist in track.artists)
+    artist_match = artist_score(source_artists, artist)
+    candidate_context = latin_key(f"{artist} {title}")
+    credited_artists_match = len(track.artists) > 1 and all(
+        artist_key(source_artist.name) in candidate_context for source_artist in track.artists
+    )
+    album = value.get("album")
+    album_match = bool(
+        track.album_title
+        and isinstance(album, str)
+        and normalized(track.album_title) == normalized(album)
+    )
+    difference = (
+        abs(track.duration_ms - duration_ms)
+        if track.duration_ms is not None and isinstance(duration_ms, int)
+        else None
+    )
     if track.isrc and isrc and track.isrc.casefold() == str(isrc).casefold():
         score += 100
         reasons.append("ISRC matches")
     if normalized(track.title) == normalized(title):
         score += 45
         reasons.append("title matches")
-    source_artists = track.ugc_artist_name or " ".join(artist.name for artist in track.artists)
-    if normalized(source_artists) == normalized(artist):
+    elif version_requires_confirmation(track.version) and normalized(
+        f"{track.title} {track.version}"
+    ) == normalized(title):
+        score += 45
+        reasons.append("title and source version match")
+    elif (
+        credited_artists_match
+        and album_match
+        and difference is not None
+        and difference <= 5_000
+        and normalized(title).startswith(normalized(track.title) + " feat ")
+    ):
+        score += 45
+        reasons.append("title and featured artist match")
+    elif (
+        artist_match
+        and album_match
+        and difference is not None
+        and difference <= 5_000
+        and abs(len(latin_key(track.title)) - len(latin_key(title))) <= 5
+        and SequenceMatcher(None, latin_key(track.title), latin_key(title)).ratio() >= 0.92
+    ):
         score += 35
-        reasons.append("artist matches")
-    if track.duration_ms is not None and isinstance(duration_ms, int):
-        difference = abs(track.duration_ms - duration_ms)
+        reasons.append("title is close on same album")
+    if artist_match:
+        artist_points, artist_reason = artist_match
+        score += artist_points
+        reasons.append(artist_reason)
+    elif credited_artists_match:
+        score += 35
+        reasons.append("credited artists match")
+    if album_match:
+        score += 25
+        reasons.append("album matches")
+    if difference is not None:
         if difference <= 2_000:
             score += 15
             reasons.append("duration within 2 seconds")
@@ -87,10 +258,13 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
             score += 3
             reasons.append("duration within 15 seconds")
     return MatchCandidate(
-        id=str(value["id"]), title=title, artist=artist,
+        id=str(value["id"]),
+        title=title,
+        artist=artist,
         album=value.get("album") if isinstance(value.get("album"), str) else None,
         duration_ms=duration_ms if isinstance(duration_ms, int) else None,
         isrc=isrc if isinstance(isrc, str) else None,
         url=value.get("url") if isinstance(value.get("url"), str) else None,
-        score=score, reasons=reasons,
+        score=score,
+        reasons=reasons,
     )

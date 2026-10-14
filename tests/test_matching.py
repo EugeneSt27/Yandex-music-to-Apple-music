@@ -1,0 +1,152 @@
+import unittest
+
+from music_transfer.models import Artist, ResourceRef, Track
+from music_transfer.pipeline.matching import decide
+
+
+def source(title: str, artist: str, album: str, duration_ms: int, version: str | None = None):
+    return Track(
+        ref=ResourceRef(provider="yandex", kind="track", id="1"),
+        title=title,
+        artists=[Artist(name=artist)],
+        album_title=album,
+        duration_ms=duration_ms,
+        version=version,
+    )
+
+
+def candidate(
+    song_id: str, title: str, artist: str, album: str, duration_ms: int, isrc: str | None = None
+):
+    return {
+        "id": song_id,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "duration_ms": duration_ms,
+        "isrc": isrc,
+    }
+
+
+class MatchingTests(unittest.TestCase):
+    def test_album_disambiguates_same_recording_on_two_releases(self):
+        track = source("Happy New Year", "ABBA", "The Essential Collection", 263_690)
+        result = decide(
+            track,
+            [
+                candidate("1", "Happy New Year", "ABBA", "Super Trouper", 263_817),
+                candidate("2", "Happy New Year", "ABBA", "The Essential Collection", 264_067),
+            ],
+        )
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "2")
+
+    def test_transliterated_artist_and_album_choose_right_release(self):
+        track = source("Снег кружится", "ВИА Пламя", "Зимняя мелодия", 252_300)
+        result = decide(
+            track,
+            [
+                candidate("1", "Снег кружится", "VIA Plamya", "Время Пик", 252_300),
+                candidate("2", "Снег кружится", "VIA Plamya", "Зимняя мелодия", 252_309),
+            ],
+        )
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "2")
+
+    def test_duration_mismatch_keeps_match_for_review(self):
+        track = source("Последний час декабря", "Секрет", "Секрет", 241_680)
+        result = decide(
+            track,
+            [candidate("1", "Последний час декабря", "Gruppa Sekret", "Секрет", 264_560)],
+        )
+        self.assertEqual(result.status, "ambiguous")
+        self.assertIn("Duration", result.reason)
+
+    def test_unconfirmed_feature_version_is_not_auto_selected(self):
+        track = source("Падает снег", "Би-2", "Саундтрек", 243_640, "feat. Чичерина")
+        result = decide(
+            track,
+            [candidate("1", "Падает снег", "Bi-2", "Саундтрек", 243_640)],
+        )
+        self.assertEqual(result.status, "ambiguous")
+        self.assertIn("version", result.reason)
+
+    def test_unrelated_candidate_is_unresolved(self):
+        track = source("Падает снег", "Би-2", "Саундтрек", 243_640)
+        result = decide(
+            track,
+            [candidate("1", "Небо без края", "Bi-2", "Нечётный воин", 319_067)],
+        )
+        self.assertEqual(result.status, "unresolved")
+        self.assertIsNone(result.selected)
+
+    def test_same_isrc_on_two_releases_is_one_recording(self):
+        track = source("Phasing Out", "House of Protection", "", 226_420)
+        result = decide(
+            track,
+            [
+                candidate("1", "Phasing Out", "House of Protection", "EP", 226_400, "ABC"),
+                candidate("2", "Phasing Out", "House of Protection", "Single", 226_400, "ABC"),
+            ],
+        )
+        self.assertEqual(result.status, "found")
+
+    def test_film_credit_does_not_change_recording_version(self):
+        track = source(
+            "Dirty Paws",
+            "Of Monsters and Men",
+            "My Head Is An Animal",
+            278_370,
+            "из фильма «Невероятная жизнь Уолтера Митти»",
+        )
+        result = decide(
+            track,
+            [candidate("1", "Dirty Paws", "Of Monsters and Men", "My Head Is An Animal", 278_293)],
+        )
+        self.assertEqual(result.status, "found")
+
+    def test_version_in_candidate_title_matches(self):
+        track = source("Манекен", "Грязь", "Борис Рыжий", 150_460, "Bonus Track")
+        result = decide(
+            track,
+            [candidate("1", "Манекен (Bonus Track)", "Грязь", "Deluxe", 150_462)],
+        )
+        self.assertEqual(result.status, "found")
+
+    def test_featured_artist_in_title_matches_source_credits(self):
+        track = Track(
+            ref=ResourceRef(provider="yandex", kind="track", id="1"),
+            title="Чёрный кот",
+            artists=[Artist(name="Браво"), Artist(name="Жанна Агузарова")],
+            album_title="Песни разных лет",
+            duration_ms=173_660,
+        )
+        result = decide(
+            track,
+            [
+                candidate(
+                    "1", "Чёрный кот (feat. Жанна Агузарова)", "Bravo", "Песни разных лет", 173_667
+                )
+            ],
+        )
+        self.assertEqual(result.status, "found")
+
+    def test_accent_and_truncated_title_match_on_same_album(self):
+        track = source("Despiertame Antes De Que Te Va", "Los Joao", "Conga", 191_140)
+        result = decide(
+            track,
+            [candidate("1", "Despiértame Antes De Que Te Vayas", "Los Joáo", "Conga", 191_147)],
+        )
+        self.assertEqual(result.status, "found")
+
+    def test_same_title_and_duration_with_wrong_artist_is_unresolved(self):
+        track = source("Love Is a Bitch", "Two Feet", "Momentum", 181_460)
+        result = decide(
+            track,
+            [candidate("1", "Love Is a Bitch", "Tiffany Milkey", "Single", 182_625)],
+        )
+        self.assertEqual(result.status, "unresolved")
+
+
+if __name__ == "__main__":
+    unittest.main()
