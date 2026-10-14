@@ -1,9 +1,12 @@
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
 from music_transfer.errors import TransferError
 from music_transfer.models import Album, Artist, Playlist, ResourceRef, Snapshot, Track
 from music_transfer.ports import Capabilities
+
+ProgressCallback = Callable[[str, int, int | None], None]
 
 
 def ref(kind: str, value: Any) -> ResourceRef:
@@ -32,6 +35,8 @@ def track_model(value: Any) -> Track:
         isrc=getattr(value, "isrc", None),
         version=value.version,
         available=value.available,
+        is_user_uploaded=True if getattr(value, "ugc_artist_name", None) is not None else None,
+        ugc_artist_name=getattr(value, "ugc_artist_name", None),
     )
 
 
@@ -49,15 +54,15 @@ class YandexSource:
     def __init__(self, token: str):
         self._token = token
 
-    async def export_snapshot(self) -> Snapshot:
-        return await asyncio.to_thread(self._export)
+    async def export_snapshot(self, progress: ProgressCallback | None = None) -> Snapshot:
+        return await asyncio.to_thread(self._export, progress)
 
-    def _export(self) -> Snapshot:
+    def _export(self, progress: ProgressCallback | None = None) -> Snapshot:
         try:
             from yandex_music import Client
 
             client = Client(self._token).init()
-            snapshot = export_client(client)
+            snapshot = export_client(client, progress)
             self.capabilities = Capabilities(read_library=True)
             return snapshot
         except TransferError:
@@ -69,29 +74,37 @@ class YandexSource:
             ) from None
 
 
-def export_client(client: Any) -> Snapshot:
-    uid = client.me.account.uid
+def export_client(client: Any, progress: ProgressCallback | None = None) -> Snapshot:
+    account = client.me.account
+    uid = require(account.uid, "идентификатор аккаунта")
+
+    def report(stage: str, completed: int, total: int | None = None) -> None:
+        if progress:
+            progress(stage, completed, total)
+
     likes = require(client.users_likes_tracks(), "лайкнутые треки")
     cache: dict[str, Track] = {}
 
-    def expand(shorts: list[Any]) -> list[Track]:
+    def expand(shorts: list[Any], stage: str) -> list[Track]:
         ids = [str(t.id) for t in shorts]
         missing = list(dict.fromkeys(i for i in ids if i not in cache))
         for start in range(0, len(missing), 100):
             values = require(client.tracks(missing[start : start + 100]), "метаданные треков")
             for value in values:
                 cache[str(value.id)] = track_model(value)
+            report(stage, min(start + 100, len(missing)), len(missing))
         if any(i not in cache for i in ids):
             raise TransferError("Часть треков не получена; полный снимок не сохранён.")
         return [cache[i] for i in ids]
 
-    liked_tracks = expand(likes.tracks or [])
+    liked_tracks = expand(likes.tracks or [], "Лайкнутые треки")
     owned = require(client.users_playlists_list(), "список плейлистов")
     saved = require(client.users_likes_playlists(), "сохранённые плейлисты")
     playlist_refs = [(p.owner.uid, p.kind) for p in owned]
     playlist_refs += [(like.playlist.owner.uid, like.playlist.kind) for like in saved]
+    playlist_refs = list(dict.fromkeys(playlist_refs))
     playlists = []
-    for owner, kind in dict.fromkeys(playlist_refs):
+    for position, (owner, kind) in enumerate(playlist_refs, start=1):
         value = require(client.users_playlists(kind, user_id=owner), "содержимое плейлиста")
         shorts = require(value.tracks, "позиции плейлиста")
         if value.track_count is not None and len(shorts) != value.track_count:
@@ -102,9 +115,12 @@ def export_client(client: Any) -> Snapshot:
                 name=value.title,
                 description=value.description,
                 ownership="owned" if str(owner) == str(uid) else "saved",
-                tracks=expand(shorts),
+                revision=getattr(value, "revision", None),
+                snapshot_version=getattr(value, "snapshot", None),
+                tracks=expand(shorts, f"Плейлист {position}/{len(playlist_refs)}"),
             )
         )
+        report("Плейлисты", position, len(playlist_refs))
     artist_likes = require(client.users_likes_artists(), "любимых артистов")
     album_likes = require(client.users_likes_albums(), "любимые альбомы")
     albums = []
@@ -120,6 +136,7 @@ def export_client(client: Any) -> Snapshot:
         )
     return Snapshot(
         source="yandex",
+        source_account_id=str(uid),
         liked_tracks=liked_tracks,
         playlists=playlists,
         liked_albums=albums,

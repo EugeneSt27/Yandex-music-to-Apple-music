@@ -29,6 +29,10 @@ class Track(Model):
     isrc: str | None = None
     version: str | None = None
     available: bool | None = None
+    # Present on user-uploaded tracks when the source exposes it.  Do not infer
+    # a catalog artist ID or turn an unknown value into ``False``.
+    is_user_uploaded: bool | None = None
+    ugc_artist_name: str | None = None
 
 
 class Album(Model):
@@ -44,6 +48,8 @@ class Playlist(Model):
     name: str
     description: str | None = None
     ownership: Literal["owned", "saved", "unknown"] = "unknown"
+    revision: int | None = None
+    snapshot_version: int | None = None
     # Lists preserve order and repeated tracks. Do not convert to sets.
     tracks: list[Track] = Field(default_factory=list)
 
@@ -51,6 +57,8 @@ class Playlist(Model):
 class Snapshot(Model):
     schema_version: Literal[1] = 1
     source: str
+    # Deliberately store the stable provider account ID, not a login or e-mail.
+    source_account_id: str | None = None
     captured_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
     liked_tracks: list[Track] = Field(default_factory=list)
     playlists: list[Playlist] = Field(default_factory=list)

@@ -61,9 +61,35 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(snapshot.playlists[0].ownership, "saved")
         self.assertEqual([t.ref.id for t in snapshot.playlists[0].tracks], ["1", "1"])
         self.assertFalse(snapshot.playlists[0].tracks[0].available)
+        self.assertIsNone(snapshot.playlists[0].revision)
+        self.assertIsNone(snapshot.playlists[0].snapshot_version)
+        self.assertEqual(snapshot.source_account_id, "10")
         self.assertEqual(snapshot.favorite_artists[0].name, "Исполнитель")
         client.tracks.assert_called_once_with(["1"])
         client.users_playlists.assert_called_once_with(5, user_id=20)
+
+    def test_ugc_metadata_and_playlist_version_survive(self):
+        client = client_fixture()
+        track = client.tracks.return_value[0]
+        track.ugc_artist_name = "Авторская подпись"
+        playlist = client.users_playlists.return_value
+        playlist.revision = 17
+        playlist.snapshot = 23
+        snapshot = export_client(client)
+        exported = snapshot.liked_tracks[0]
+        self.assertTrue(exported.is_user_uploaded)
+        self.assertEqual(exported.ugc_artist_name, "Авторская подпись")
+        self.assertEqual(snapshot.playlists[0].revision, 17)
+        self.assertEqual(snapshot.playlists[0].snapshot_version, 23)
+        self.assertEqual(Snapshot.model_validate_json(snapshot.model_dump_json()), snapshot)
+
+    def test_export_reports_progress(self):
+        progress = Mock()
+        export_client(client_fixture(), progress)
+        self.assertIn(
+            ("Лайкнутые треки", 1, 1),
+            [call.args for call in progress.call_args_list],
+        )
 
     def test_missing_track_stops_export(self):
         client = client_fixture()

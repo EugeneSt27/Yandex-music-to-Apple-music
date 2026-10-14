@@ -32,9 +32,16 @@ def providers() -> None:
 def probe_yandex() -> None:
     """Прочитать коллекцию и показать количества без сохранения снимка."""
     snapshot = read_yandex()
-    typer.echo(
+    typer.echo(snapshot_summary(snapshot))
+
+
+def snapshot_summary(snapshot) -> str:
+    playlist_tracks = sum(len(playlist.tracks) for playlist in snapshot.playlists)
+    ugc_tracks = sum(track.is_user_uploaded is True for track in snapshot.liked_tracks)
+    return (
         f"Треки: {len(snapshot.liked_tracks)}, плейлисты: {len(snapshot.playlists)}, "
-        f"артисты: {len(snapshot.favorite_artists)}, альбомы: {len(snapshot.liked_albums)}"
+        f"позиции в плейлистах: {playlist_tracks}, артисты: {len(snapshot.favorite_artists)}, "
+        f"альбомы: {len(snapshot.liked_albums)}, пользовательские треки: {ugc_tracks}"
     )
 
 
@@ -48,7 +55,11 @@ def read_yandex():
         )
         if not token:
             raise TransferError("Сначала выполните auth-yandex.")
-        return asyncio.run(YandexSource(token).export_snapshot())
+        def progress(stage: str, completed: int, total: int | None) -> None:
+            suffix = f"{completed}/{total}" if total is not None else str(completed)
+            typer.echo(f"{stage}: {suffix}")
+
+        return asyncio.run(YandexSource(token).export_snapshot(progress))
     except TransferError as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
@@ -99,6 +110,7 @@ def export_yandex(output: Path | None = None) -> None:
         typer.echo("Не удалось сохранить снимок. Проверьте путь и свободное место.", err=True)
         raise typer.Exit(1) from None
     typer.echo(f"Снимок сохранён: {path.resolve()}")
+    typer.echo(snapshot_summary(snapshot))
 
 
 @app.command()
