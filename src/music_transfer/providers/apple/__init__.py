@@ -1,1 +1,1 @@
-"""Apple destination adapter. API integration pending."""
+"""Read-only Apple Music web-session adapter."""

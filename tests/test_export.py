@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from music_transfer.errors import TransferError
 from music_transfer.models import Snapshot
 from music_transfer.pipeline.export import load_snapshot, save_snapshot
+from music_transfer.providers.apple.web import credentials_from_headers
 from music_transfer.providers.yandex.adapter import export_client
 
 
@@ -43,6 +44,14 @@ def client_fixture():
 
 
 class ExportTests(unittest.TestCase):
+    def test_apple_web_credentials_require_both_secret_headers(self):
+        credentials = credentials_from_headers(
+            {"Authorization": "Bearer public", "Media-User-Token": "private"}
+        )
+        self.assertIsNotNone(credentials)
+        self.assertEqual(credentials.headers()["Media-User-Token"], "private")
+        self.assertIsNone(credentials_from_headers({"Authorization": "Bearer public"}))
+
     def test_artist_credit_without_catalog_id_is_preserved(self):
         client = client_fixture()
         client.tracks.return_value[0].artists = [NS(id=None, name="Имя из метаданных")]

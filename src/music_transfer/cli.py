@@ -7,6 +7,7 @@ import typer
 from music_transfer.config import Settings
 from music_transfer.errors import TransferError
 from music_transfer.pipeline.export import save_snapshot
+from music_transfer.providers.apple.web import authenticate, load_credentials, probe
 from music_transfer.providers.yandex.adapter import YandexSource
 from music_transfer.storage.credentials import load_token, save_token
 
@@ -114,7 +115,25 @@ def export_yandex(output: Path | None = None) -> None:
 
 
 @app.command()
+def auth_apple() -> None:
+    """Open the dedicated local Chrome profile for Apple Music sign-in."""
+    try:
+        asyncio.run(authenticate(Settings().apple_profile_dir))
+        typer.echo("Apple web-сессия сохранена в системном хранилище.")
+    except TransferError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
 def probe_apple() -> None:
-    """Reserved for a read-only authorization probe."""
-    typer.echo("Not implemented: Apple adapter is the next step.", err=True)
-    raise typer.Exit(2)
+    """Check Apple storefront and library access without writing data."""
+    try:
+        credentials = load_credentials()
+        if not credentials:
+            raise TransferError("Сначала выполните auth-apple.")
+        result = probe(credentials)
+        typer.echo(f"Apple Music: storefront {result.storefront}; доступ к библиотеке подтверждён.")
+    except TransferError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None

@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Path("data")
+    apple_profile_dir: Path = Path("data/apple-browser-profile")
     yandex_token: SecretStr | None = None
     apple_developer_token: SecretStr | None = None
     apple_user_token: SecretStr | None = None
