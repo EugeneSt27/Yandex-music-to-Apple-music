@@ -1,0 +1,232 @@
+"""Validate and import high-confidence recovery matches without reposting uncertain writes."""
+
+import csv
+import hashlib
+import re
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from pathlib import Path
+
+from music_transfer.errors import TransferError
+from music_transfer.models import Snapshot, Track
+from music_transfer.pipeline.importing import (
+    WRITE_BATCH_SIZE,
+    TransferJournal,
+    _confirm,
+    _retry_read,
+    _tracks,
+    report_path,
+    write_not_added,
+)
+from music_transfer.pipeline.matching import decide, normalized
+from music_transfer.pipeline.pilot import SearchCache, search_term
+from music_transfer.pipeline.recovery import catalog_term
+from music_transfer.providers.apple import web
+
+VERSION_WORDS = re.compile(
+    r"\b(?:live|acoustic|remix|instrumental|demo|slowed|sped|karaoke|radio edit|drum mix|8 bit)\b"
+)
+TITLE_EVIDENCE = frozenset(
+    {
+        "title matches",
+        "title and source version match",
+        "title and featured artist match",
+        "title is close on same album",
+        "ISRC matches",
+    }
+)
+ARTIST_EVIDENCE = frozenset(
+    {
+        "artist matches",
+        "artist transliteration matches",
+        "artist transliteration is close",
+        "credited artists match",
+        "ISRC matches",
+    }
+)
+
+
+def _safe_match(track: Track, candidate) -> bool:
+    reasons = set(candidate.reasons)
+    if not reasons.intersection(TITLE_EVIDENCE) or not reasons.intersection(ARTIST_EVIDENCE):
+        return False
+    if (
+        track.duration_ms is None
+        or candidate.duration_ms is None
+        or abs(track.duration_ms - candidate.duration_ms) > 5_000
+    ):
+        return False
+    if not track.version:
+        source_words = set(VERSION_WORDS.findall(normalized(track.title)))
+        candidate_words = set(VERSION_WORDS.findall(normalized(candidate.title)))
+        if candidate_words - source_words:
+            return False
+    return True
+
+
+def _validated_candidates(track: Track, cache: SearchCache, storefront: str):
+    direct = cache.get_apple_search(storefront, catalog_term(track))
+    if direct is None:
+        raise TransferError("Кэш прямого поиска Apple неполон; повторите retry-missing.")
+    by_id: dict[str, dict[str, object]] = {}
+    for item in cache.get(storefront, search_term(track)) or []:
+        cached, song = cache.get_apple_lookup(storefront, str(item["id"]))
+        if cached and song is not None:
+            by_id[str(song["id"])] = song
+    by_id.update({str(song["id"]): song for song in direct})
+    return list(by_id.values())
+
+
+def apply_recovery(
+    snapshot: Snapshot,
+    snapshot_bytes: bytes,
+    recovery_path: Path,
+    credentials: web.AppleWebCredentials,
+    data_dir: Path,
+    *,
+    execute: bool = False,
+    limit: int | None = None,
+    progress: Callable[[int, int, Counter[str]], None] | None = None,
+) -> tuple[Counter[str], str | None]:
+    """Preview or add safe matches from a complete recovery report.
+
+    Every selected ID is recalculated from the saved catalog response. The existing
+    transfer journal ties the snapshot to the Apple account and prevents reposts.
+    """
+    storefront = _retry_read(lambda: web.probe(credentials)).storefront
+    fingerprint = hashlib.sha256(credentials.media_user_token.encode()).hexdigest()[:12]
+    run_id = hashlib.sha256(snapshot_bytes + storefront.encode() + fingerprint.encode()).hexdigest()[:12]
+    if recovery_path.stem != f"recovery-candidates-{run_id}":
+        raise TransferError("Отчёт поиска относится к другому снимку или аккаунту Apple.")
+    tracks = _tracks(snapshot)
+    tracks_by_id = {track.ref.id: track for track in tracks}
+    with recovery_path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    required = {"yandex_id", "new_status", "apple_id", "catalog_query"}
+    if not rows or not required.issubset(rows[0]):
+        raise TransferError("Отчёт повторного поиска пуст или имеет неверные столбцы.")
+    ids = [row["yandex_id"] for row in rows]
+    if len(ids) != len(set(ids)) or any(source_id not in tracks_by_id for source_id in ids):
+        raise TransferError("Отчёт повторного поиска содержит повторные или чужие ID Яндекса.")
+
+    journal = TransferJournal(data_dir / "transfer.sqlite", run_id)
+    cache = SearchCache(data_dir / "search-cache.sqlite")
+    counts: Counter[str] = Counter()
+    try:
+        recorded = journal.connection.execute(
+            "SELECT COUNT(*) FROM song_transfer WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+        if recorded != len(tracks):
+            raise TransferError("Журнал переноса не соответствует снимку; запись остановлена.")
+        unresolved = {
+            track.ref.id
+            for track in tracks
+            if (entry := journal.get(track.ref.id)) and entry[0] == "unresolved"
+        }
+        if not unresolved.issubset(ids):
+            raise TransferError("Отчёт повторного поиска неполон: в нём нет части нерешённых треков.")
+
+        safe: list[tuple[str, str]] = []
+        for row in rows:
+            source_id = row["yandex_id"]
+            if row["new_status"] != "found":
+                counts["not_found_or_ambiguous"] += 1
+                continue
+            track = tracks_by_id[source_id]
+            if row["catalog_query"] != catalog_term(track):
+                raise TransferError("Поисковый запрос в отчёте не соответствует снимку Яндекса.")
+            decision = decide(track, _validated_candidates(track, cache, storefront))
+            if (
+                decision.status != "found"
+                or decision.selected is None
+                or decision.selected.id != row["apple_id"]
+            ):
+                counts["changed_or_invalid_match"] += 1
+                continue
+            if not _safe_match(track, decision.selected):
+                counts["needs_review"] += 1
+                continue
+            entry = journal.get(source_id)
+            if entry and entry[0] == "added":
+                counts["already_added"] += 1
+            elif entry and entry[0] in {"submitted", "pending", "uncertain", "write_error"}:
+                counts["awaiting_or_error"] += 1
+            elif entry and entry[0] == "unresolved":
+                safe.append((source_id, decision.selected.id))
+            else:
+                counts["unexpected_journal_status"] += 1
+
+        present = _retry_read(lambda: web.library_catalog_ids(credentials))
+        existing = [(source_id, apple_id) for source_id, apple_id in safe if apple_id in present]
+        to_post = [(source_id, apple_id) for source_id, apple_id in safe if apple_id not in present]
+        counts["already_in_library"] = len(existing)
+        counts["ready_to_submit"] = len(to_post)
+        counts["unique_ids_to_submit"] = len({apple_id for _, apple_id in to_post})
+        if not execute:
+            return counts, None
+
+        for source_id, apple_id in existing:
+            journal.set(source_id, "added", apple_id, "Уже найдено в библиотеке Apple Music")
+        for source_id, apple_id in journal.awaiting_confirmation():
+            if apple_id in present:
+                journal.set(source_id, "added", apple_id, "Подтверждено в библиотеке Apple Music")
+        output = report_path(data_dir, run_id)
+        write_not_added(tracks, journal, output)
+        sources_by_apple: dict[str, list[str]] = defaultdict(list)
+        for source_id, apple_id in to_post:
+            sources_by_apple[apple_id].append(source_id)
+        operations = list(sources_by_apple.items())
+        if limit is not None:
+            operations = operations[:limit]
+        first_write = True
+        offset = 0
+        while offset < len(operations):
+            size = 1 if first_write else WRITE_BATCH_SIZE
+            group = operations[offset : offset + size]
+            offset += len(group)
+            for apple_id, source_ids in group:
+                for source_id in source_ids:
+                    journal.set(source_id, "pending", apple_id, "Отправка в Apple Music начата")
+            ids_to_send = [apple_id for apple_id, _ in group]
+            try:
+                web.add_songs_to_library(credentials, ids_to_send)
+            except TransferError as error:
+                rejected = any(f"HTTP {code}" in str(error) for code in range(400, 500))
+                for apple_id, source_ids in group:
+                    for source_id in source_ids:
+                        journal.set(
+                            source_id,
+                            "write_error" if rejected else "uncertain",
+                            apple_id,
+                            str(error),
+                        )
+                write_not_added(tracks, journal, output)
+                raise
+            first_write = False
+            for apple_id, source_ids in group:
+                for source_id in source_ids:
+                    journal.set(
+                        source_id,
+                        "submitted",
+                        apple_id,
+                        "Apple Music принял запрос; ожидается проверка",
+                    )
+            write_not_added(tracks, journal, output)
+            if progress:
+                progress(offset, len(operations), journal.counts(tracks))
+            if offset < len(operations):
+                time.sleep(1)
+
+        verification_error = None
+        if operations:
+            verification_error = _confirm(journal, credentials)
+            write_not_added(tracks, journal, output)
+        totals = journal.counts(tracks)
+        counts["actually_submitted_ids"] = len(operations)
+        counts["confirmed_total"] = totals["added"]
+        counts["submitted_total"] = totals["submitted"]
+        return counts, verification_error
+    finally:
+        cache.close()
+        journal.close()

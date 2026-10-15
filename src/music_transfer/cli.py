@@ -7,6 +7,7 @@ import typer
 
 from music_transfer.config import Settings
 from music_transfer.errors import TransferError
+from music_transfer.pipeline.apply_recovery import apply_recovery
 from music_transfer.pipeline.export import load_snapshot, save_snapshot
 from music_transfer.pipeline.importing import run_transfer
 from music_transfer.pipeline.pilot import (
@@ -334,6 +335,71 @@ def retry_missing(
         )
         typer.echo(f"Кандидаты: {output.resolve()}")
         typer.echo(f"Итог: {dict(counts)}. Библиотека Apple Music не изменена.")
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def apply_recovery_matches(
+    recovery: Annotated[Path, typer.Option(help="Полный CSV команды retry-missing.")],
+    snapshot: Annotated[
+        Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
+    ] = None,
+    execute: Annotated[
+        bool, typer.Option(help="Добавить проверенные совпадения; без флага только показать план.")
+    ] = False,
+    limit: Annotated[
+        int | None, typer.Option(min=1, help="При записи ограничить число разных ID Apple.")
+    ] = None,
+) -> None:
+    """Проверить повторный поиск и добавить только безопасные совпадения."""
+    try:
+        data_dir = Settings().data_dir
+        if snapshot is None:
+            snapshots = list(data_dir.glob("yandex-*.json"))
+            if not snapshots:
+                raise TransferError("Снимок Яндекса не найден; выполните export-yandex.")
+            snapshot = max(snapshots, key=lambda path: path.stat().st_mtime)
+        snapshot_bytes = snapshot.read_bytes()
+        source = load_snapshot(snapshot)
+        credentials = load_credentials()
+        if not credentials:
+            raise TransferError("Сначала выполните auth-apple в интерактивном PowerShell.")
+
+        def progress(completed, total, counts) -> None:
+            typer.echo(
+                f"Отправлено ID Apple: {completed}/{total}; "
+                f"подтверждено в библиотеке: {counts['added']}; "
+                f"ожидает подтверждения: {counts['submitted']}"
+            )
+
+        counts, verification_error = apply_recovery(
+            source,
+            snapshot_bytes,
+            recovery,
+            credentials,
+            data_dir,
+            execute=execute,
+            limit=limit,
+            progress=progress if execute else None,
+        )
+        typer.echo(
+            f"Повторный поиск: можно отправить {counts['ready_to_submit']} исходных треков "
+            f"({counts['unique_ids_to_submit']} разных ID Apple); "
+            f"уже в библиотеке: {counts['already_in_library']}; "
+            f"оставлено для проверки: {counts['needs_review'] + counts['changed_or_invalid_match']}."
+        )
+        if execute:
+            typer.echo(
+                f"Отправлено разных ID: {counts['actually_submitted_ids']}; "
+                f"всего подтверждено в библиотеке: {counts['confirmed_total']}; "
+                f"ожидает подтверждения: {counts['submitted_total']}."
+            )
+            if verification_error:
+                typer.echo(f"Проверка библиотеки не завершилась: {verification_error}", err=True)
+        else:
+            typer.echo("Это предварительный просмотр: библиотека и журнал не изменены.")
     except (TransferError, OSError, ValueError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
