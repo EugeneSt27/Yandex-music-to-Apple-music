@@ -63,7 +63,13 @@ def artist_key(value: str) -> str:
 
 
 def version_requires_confirmation(version: str | None) -> bool:
-    return bool(version and not re.match(r"^из (фильма|сериала)\b", normalized(version)))
+    return bool(
+        version
+        and re.search(
+            r"\b(?:live|acoustic|remix|instrumental|demo|slowed|sped|karaoke|feat|cover)\b",
+            normalized(version),
+        )
+    )
 
 
 def version_confirmed(version: str, candidate_title: str, candidate_artist: str) -> bool:
@@ -256,7 +262,7 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
     if normalized(track.title) == normalized(title):
         score += 45
         reasons.append("title matches")
-    elif version_requires_confirmation(track.version) and normalized(
+    elif track.version and normalized(
         f"{track.title} {track.version}"
     ) == normalized(title):
         score += 60

@@ -58,12 +58,9 @@ def _safe_match(track: Track, candidate) -> bool:
         or abs(track.duration_ms - candidate.duration_ms) > 5_000
     ):
         return False
-    if not track.version:
-        source_words = set(VERSION_WORDS.findall(normalized(track.title)))
-        candidate_words = set(VERSION_WORDS.findall(normalized(candidate.title)))
-        if candidate_words - source_words:
-            return False
-    return True
+    source_words = set(VERSION_WORDS.findall(normalized(f"{track.title} {track.version or ''}")))
+    candidate_words = set(VERSION_WORDS.findall(normalized(candidate.title)))
+    return not candidate_words - source_words
 
 
 def _validated_candidates(track: Track, cache: SearchCache, storefront: str):

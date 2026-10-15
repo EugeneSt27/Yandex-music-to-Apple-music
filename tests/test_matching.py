@@ -145,6 +145,19 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(result.selected.id, "1637162940")
         self.assertTrue(_safe_match(track, result.selected))
 
+    def test_remaster_label_does_not_block_exact_recording(self):
+        track = source("Maniac", "Michael Sembello", "Flashdance", 244_700, "Remastered")
+        result = decide(track, [
+            candidate("1", "Maniac", "Michael Sembello", "Soundtrack", 244_707)
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_live_version_still_requires_confirmation(self):
+        track = source("Song", "Artist", "Album", 200_000, "Live")
+        result = decide(track, [candidate("1", "Song", "Artist", "Album", 200_000)])
+        self.assertEqual(result.status, "ambiguous")
+
     def test_featured_title_beats_cover_without_album_match(self):
         track = Track(
             ref=ResourceRef(provider="yandex", kind="track", id="1"),
