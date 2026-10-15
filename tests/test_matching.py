@@ -1,6 +1,7 @@
 import unittest
 
 from music_transfer.models import Artist, ResourceRef, Track
+from music_transfer.pipeline.apply_recovery import _safe_match
 from music_transfer.pipeline.matching import decide
 
 
@@ -118,6 +119,50 @@ class MatchingTests(unittest.TestCase):
         ])
         self.assertEqual(result.status, "found")
         self.assertEqual(result.selected.id, "1065445915")
+
+    def test_same_song_editions_with_small_duration_difference_are_one_choice(self):
+        track = source("Намасте", "Drummatix", "Намасте", 210_000)
+        result = decide(track, [
+            candidate("1696657432", "Намасте", "DRUMMATIX", "Намасте - Single", 210_000),
+            candidate("1690253101", "Намасте", "DRUMMATIX", "Тайлаган - EP", 206_518),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "1696657432")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_feature_in_artist_credit_confirms_source_version(self):
+        track = source(
+            "VAMPIR", "IC3PEAK", "KISS OF DEATH", 142_250,
+            "feat. Oli Sykes of Bring Me The Horizon",
+        )
+        result = decide(track, [
+            candidate("1637162940", "VAMPIR", "IC3PEAK, Oli Sykes & Bring Me The Horizon",
+                      "KISS OF DEATH", 142_250),
+            candidate("1596964707", "VAMPIR", "IC3PEAK, Oli Sykes & Bring Me The Horizon",
+                      "VAMPIR - Single", 143_551),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "1637162940")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_featured_title_beats_cover_without_album_match(self):
+        track = Track(
+            ref=ResourceRef(provider="yandex", kind="track", id="1"),
+            title="God Is A Weapon",
+            artists=[Artist(name="Falling In Reverse"), Artist(name="Marilyn Manson")],
+            album_title="God Is A Weapon",
+            duration_ms=215_460,
+        )
+        result = decide(track, [
+            candidate("cover", "God Is a Weapon", "Halocene", "God Is a Weapon - Single",
+                      214_778),
+            candidate("1812675240", "God Is a Weapon (feat. Marilyn Manson)",
+                      "Falling In Reverse", "God Is a Weapon (feat. Marilyn Manson) - Single",
+                      215_444),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "1812675240")
+        self.assertTrue(_safe_match(track, result.selected))
 
     def test_film_credit_does_not_change_recording_version(self):
         track = source(

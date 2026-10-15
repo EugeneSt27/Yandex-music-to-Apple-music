@@ -457,7 +457,8 @@ def manual_checklist(
         if output is None:
             output = Settings().data_dir / f"manual-checklist-{missed.stem.removeprefix('not-added-')}.csv"
         counts = build_manual_checklist(
-            load_snapshot(snapshot), missed, ambiguous, recovery, output
+            load_snapshot(snapshot), missed, ambiguous, recovery, output,
+            cache_path=Settings().data_dir / "search-cache.sqlite",
         )
         typer.echo(
             f"Ручной поиск: спорных {counts['ambiguous']}, без совпадения "

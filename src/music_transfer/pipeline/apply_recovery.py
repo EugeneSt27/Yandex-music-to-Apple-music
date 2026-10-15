@@ -41,6 +41,7 @@ ARTIST_EVIDENCE = frozenset(
         "artist matches",
         "artist transliteration matches",
         "artist transliteration is close",
+        "primary artist matches",
         "credited artists match",
         "ISRC matches",
     }

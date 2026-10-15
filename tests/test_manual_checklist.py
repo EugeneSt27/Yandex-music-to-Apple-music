@@ -6,6 +6,7 @@ from pathlib import Path
 from music_transfer.errors import TransferError
 from music_transfer.models import ResourceRef, Snapshot, Track
 from music_transfer.pipeline.manual_checklist import build_manual_checklist
+from music_transfer.pipeline.pilot import SearchCache
 
 
 class ManualChecklistTests(unittest.TestCase):
@@ -53,3 +54,19 @@ class ManualChecklistTests(unittest.TestCase):
             self.assertEqual(rows[0]["candidate_note"], "Подсказка, совпадение не подтверждено")
             with self.assertRaisesRegex(TransferError, "уже существует"):
                 build_manual_checklist(snapshot, missed, ambiguous, recovery, output)
+
+            cache_path = root / "search-cache.sqlite"
+            cache = SearchCache(cache_path)
+            cache.put_apple_search("kg", "Song 1", [
+                {"id": "101", "artist": "A", "title": "Song 1", "album": "Current",
+                 "duration_ms": 180_000, "url": "https://example.com/current"},
+            ])
+            cache.put_apple_search("kg", "Song 2", [])
+            cache.close()
+            refreshed = root / "refreshed.csv"
+            build_manual_checklist(
+                snapshot, missed, ambiguous, recovery, refreshed, cache_path=cache_path
+            )
+            with refreshed.open(encoding="utf-8-sig", newline="") as stream:
+                current_rows = list(csv.DictReader(stream))
+            self.assertEqual(current_rows[0]["candidate_url"], "https://example.com/current")

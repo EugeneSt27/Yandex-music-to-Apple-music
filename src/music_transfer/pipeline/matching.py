@@ -66,6 +66,17 @@ def version_requires_confirmation(version: str | None) -> bool:
     return bool(version and not re.match(r"^из (фильма|сериала)\b", normalized(version)))
 
 
+def version_confirmed(version: str, candidate_title: str, candidate_artist: str) -> bool:
+    context = latin_key(f"{candidate_title} {candidate_artist}")
+    expected = latin_key(version)
+    if expected in context:
+        return True
+    if expected.startswith("feat "):
+        guest_words = set(expected.split()) - {"feat", "of"}
+        return bool(guest_words) and guest_words.issubset(set(context.split()))
+    return False
+
+
 def artist_score(source: str, destination: str) -> tuple[int, str] | None:
     if normalized(source) == normalized(destination):
         return 35, "artist matches"
@@ -129,7 +140,7 @@ def same_recording(left: MatchCandidate, right: MatchCandidate) -> bool:
         and artist_key(left.artist) == artist_key(right.artist)
         and left.duration_ms is not None
         and right.duration_ms is not None
-        and abs(left.duration_ms - right.duration_ms) <= 3_000
+        and abs(left.duration_ms - right.duration_ms) <= 5_000
     )
 
 
@@ -170,6 +181,7 @@ def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecisi
             "artist matches",
             "artist transliteration matches",
             "artist transliteration is close",
+            "primary artist matches",
             "credited artists match",
             "album matches",
             "ISRC matches",
@@ -191,7 +203,7 @@ def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecisi
     )
     version_mismatch = bool(
         version_requires_confirmation(track.version)
-        and latin_key(track.version) not in latin_key(f"{best.title} {best.artist}")
+        and not version_confirmed(track.version, best.title, best.artist)
     )
     if not duration_mismatch and not version_mismatch:
         return MatchDecision(source, "found", "High-confidence metadata match", best, candidates)
@@ -214,6 +226,15 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
     score = 0
     source_artists = track.ugc_artist_name or " ".join(artist.name for artist in track.artists)
     artist_match = artist_score(source_artists, artist)
+    primary_artist = track.artists[0].name if track.artists else track.ugc_artist_name or ""
+    primary_key = artist_key(primary_artist) if primary_artist else ""
+    destination_key = artist_key(artist)
+    primary_match = bool(
+        primary_key
+        and (destination_key == primary_key or destination_key.startswith(primary_key + " "))
+    )
+    if artist_match is None and primary_match:
+        artist_match = (30, "primary artist matches")
     candidate_context = latin_key(f"{artist} {title}")
     credited_artists_match = len(track.artists) > 1 and all(
         artist_key(source_artist.name) in candidate_context for source_artist in track.artists
@@ -241,8 +262,8 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
         score += 60
         reasons.append("title and source version match")
     elif (
-        credited_artists_match
-        and album_match
+        (credited_artists_match or bool(track.version and version_confirmed(track.version, title, artist)))
+        and primary_match
         and difference is not None
         and difference <= 5_000
         and normalized(title).startswith(normalized(track.title) + " feat ")
