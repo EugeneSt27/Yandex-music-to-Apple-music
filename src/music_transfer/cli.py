@@ -301,8 +301,11 @@ def retry_missing(
         Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
     ] = None,
     limit: Annotated[
-        int | None, typer.Option(min=1, help="Проверить только первые N нерешённых треков.")
+        int | None, typer.Option(min=1, help="Проверить только первые N выбранных треков.")
     ] = None,
+    only_ambiguous: Annotated[
+        bool, typer.Option(help="Проверить только спорные треки; отчёт сохранится отдельно.")
+    ] = False,
 ) -> None:
     """Повторно поискать пропущенные песни без добавления в Apple Music."""
     try:
@@ -316,7 +319,8 @@ def retry_missing(
         credentials = load_credentials()
         if not credentials:
             raise TransferError("Сначала выполните auth-apple в интерактивном PowerShell.")
-        output = data_dir / f"recovery-candidates-{missed.stem.removeprefix('not-added-')}.csv"
+        prefix = "ambiguous-candidates" if only_ambiguous else "recovery-candidates"
+        output = data_dir / f"{prefix}-{missed.stem.removeprefix('not-added-')}.csv"
 
         def progress(completed, total, counts) -> None:
             typer.echo(
@@ -332,6 +336,7 @@ def retry_missing(
             output,
             limit,
             progress,
+            status="ambiguous" if only_ambiguous else "unresolved",
         )
         typer.echo(f"Кандидаты: {output.resolve()}")
         typer.echo(f"Итог: {dict(counts)}. Библиотека Apple Music не изменена.")

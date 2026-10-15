@@ -1,4 +1,4 @@
-"""Read-only second search pass for tracks left unresolved by the first transfer."""
+"""Read-only second search pass for tracks left unresolved or ambiguous."""
 
 import csv
 import os
@@ -68,8 +68,10 @@ def run_recovery(
     output: Path,
     limit: int | None = None,
     progress: Callable[[int, int, Counter[str]], None] | None = None,
+    *,
+    status: str = "unresolved",
 ) -> tuple[Path, Counter[str]]:
-    """Search the Apple Music catalog for each unresolved song.
+    """Search the Apple Music catalog for songs with the selected journal status.
 
     This function never changes the Apple library or the transfer journal. Results
     are checkpointed after every batch, so a stopped run can reuse the search cache.
@@ -78,7 +80,9 @@ def run_recovery(
     tracks = {track.ref.id: track for track in snapshot.liked_tracks}
     with missed_path.open(encoding="utf-8-sig", newline="") as stream:
         missed = list(csv.DictReader(stream))
-    selected = [row for row in missed if row["status"] == "unresolved"]
+    if status not in {"unresolved", "ambiguous"}:
+        raise ValueError(f"Неподдерживаемый статус для поиска: {status}")
+    selected = [row for row in missed if row["status"] == status]
     unknown = [row["yandex_id"] for row in selected if row["yandex_id"] not in tracks]
     if unknown:
         raise TransferError(f"CSV не соответствует снимку Яндекса: неизвестных ID {len(unknown)}.")

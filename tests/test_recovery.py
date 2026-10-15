@@ -67,6 +67,47 @@ class RecoveryTests(unittest.TestCase):
                 search.assert_called_once()
                 add.assert_not_called()
 
+    def test_ambiguous_search_selects_only_ambiguous_rows(self):
+        snapshot = Snapshot(
+            source="yandex",
+            liked_tracks=[track("1", "Unresolved"), track("2", "Ambiguous")],
+        )
+        credentials = AppleWebCredentials("Bearer example", "user example")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            missed = root / "not-added.csv"
+            with missed.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=["yandex_id", "status"])
+                writer.writeheader()
+                writer.writerows(
+                    [
+                        {"yandex_id": "1", "status": "unresolved"},
+                        {"yandex_id": "2", "status": "ambiguous"},
+                    ]
+                )
+            song = {
+                "id": "202", "title": "Ambiguous", "artist": "Artist",
+                "album": "Single", "duration_ms": 180_000,
+            }
+            with (
+                patch("music_transfer.pipeline.recovery.web.probe", return_value=AppleProbe("kg", True)),
+                patch("music_transfer.pipeline.recovery.web.search_songs", return_value=[song]) as search,
+                patch("music_transfer.pipeline.recovery.web.add_songs_to_library") as add,
+            ):
+                output = root / "ambiguous-candidates.csv"
+                _, counts = run_recovery(
+                    snapshot, missed, credentials, root / "cache.sqlite", output,
+                    status="ambiguous",
+                )
+                self.assertEqual(counts["found"], 1)
+                with output.open(encoding="utf-8-sig", newline="") as stream:
+                    rows = list(csv.DictReader(stream))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["yandex_id"], "2")
+                self.assertEqual(rows[0]["old_status"], "ambiguous")
+                search.assert_called_once_with(credentials, "kg", "Artist Ambiguous")
+                add.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
