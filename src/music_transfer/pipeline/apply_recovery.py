@@ -87,6 +87,7 @@ def apply_recovery(
     *,
     execute: bool = False,
     limit: int | None = None,
+    recheck_all: bool = False,
     progress: Callable[[int, int, Counter[str]], None] | None = None,
 ) -> tuple[Counter[str], str | None]:
     """Preview or add safe matches from a complete recovery report.
@@ -134,32 +135,33 @@ def apply_recovery(
         safe: list[tuple[str, str]] = []
         for row in rows:
             source_id = row["yandex_id"]
-            if row["new_status"] != "found":
+            entry = journal.get(source_id)
+            if entry and entry[0] == "added":
+                counts["already_added"] += 1
+                continue
+            if entry and entry[0] in {"submitted", "pending", "uncertain", "write_error"}:
+                counts["awaiting_or_error"] += 1
+                continue
+            if not entry or entry[0] != expected_status:
+                counts["unexpected_journal_status"] += 1
+                continue
+            if not recheck_all and row["new_status"] != "found":
                 counts["not_found_or_ambiguous"] += 1
                 continue
             track = tracks_by_id[source_id]
             if row["catalog_query"] != catalog_term(track):
                 raise TransferError("Поисковый запрос в отчёте не соответствует снимку Яндекса.")
             decision = decide(track, _validated_candidates(track, cache, storefront))
-            if (
-                decision.status != "found"
-                or decision.selected is None
-                or decision.selected.id != row["apple_id"]
-            ):
+            if decision.status != "found" or decision.selected is None:
+                counts["not_found_or_ambiguous"] += 1
+                continue
+            if not recheck_all and decision.selected.id != row["apple_id"]:
                 counts["changed_or_invalid_match"] += 1
                 continue
             if not _safe_match(track, decision.selected):
                 counts["needs_review"] += 1
                 continue
-            entry = journal.get(source_id)
-            if entry and entry[0] == "added":
-                counts["already_added"] += 1
-            elif entry and entry[0] in {"submitted", "pending", "uncertain", "write_error"}:
-                counts["awaiting_or_error"] += 1
-            elif entry and entry[0] == expected_status:
-                safe.append((source_id, decision.selected.id))
-            else:
-                counts["unexpected_journal_status"] += 1
+            safe.append((source_id, decision.selected.id))
 
         present = _retry_read(lambda: web.library_catalog_ids(credentials))
         existing = [(source_id, apple_id) for source_id, apple_id in safe if apple_id in present]

@@ -72,6 +72,17 @@ def artist_score(source: str, destination: str) -> tuple[int, str] | None:
     left, right = artist_key(source), artist_key(destination)
     if left == right:
         return 35, "artist transliteration matches"
+    # Russian "дж" is commonly written as either "dzh" or "j" in artist names.
+    phonetic_left, phonetic_right = left.replace("dzh", "j"), right.replace("dzh", "j")
+    if (
+        len(phonetic_left) >= 4
+        and len(phonetic_right) >= 4
+        and phonetic_left[0] == phonetic_right[0]
+        and len(phonetic_left.split()) == len(phonetic_right.split())
+        and abs(len(phonetic_left) - len(phonetic_right)) <= 2
+        and SequenceMatcher(None, phonetic_left, phonetic_right).ratio() >= 0.85
+    ):
+        return 25, "artist transliteration is close"
     if (
         len(left) >= 4
         and len(right) >= 4
@@ -109,6 +120,19 @@ class MatchDecision:
         return asdict(self)
 
 
+def same_recording(left: MatchCandidate, right: MatchCandidate) -> bool:
+    """Treat equivalent catalog editions as one choice even when Apple IDs differ."""
+    if left.isrc and right.isrc and left.isrc.casefold() == right.isrc.casefold():
+        return True
+    return (
+        normalized(left.title) == normalized(right.title)
+        and artist_key(left.artist) == artist_key(right.artist)
+        and left.duration_ms is not None
+        and right.duration_ms is not None
+        and abs(left.duration_ms - right.duration_ms) <= 3_000
+    )
+
+
 def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecision:
     candidates = sorted(
         (_score(track, value) for value in raw_candidates), key=lambda item: -item.score
@@ -136,9 +160,7 @@ def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecisi
         (
             candidate
             for candidate in candidates[1:]
-            if not (
-                best.isrc and candidate.isrc and best.isrc.casefold() == candidate.isrc.casefold()
-            )
+            if not same_recording(best, candidate)
         ),
         None,
     )
@@ -216,7 +238,7 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
     elif version_requires_confirmation(track.version) and normalized(
         f"{track.title} {track.version}"
     ) == normalized(title):
-        score += 45
+        score += 60
         reasons.append("title and source version match")
     elif (
         credited_artists_match

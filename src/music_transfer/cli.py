@@ -359,6 +359,9 @@ def apply_recovery_matches(
     limit: Annotated[
         int | None, typer.Option(min=1, help="При записи ограничить число разных ID Apple.")
     ] = None,
+    recheck_all: Annotated[
+        bool, typer.Option(help="Заново оценить все текущие пропуски из отчёта по новым правилам.")
+    ] = False,
 ) -> None:
     """Проверить повторный поиск и добавить только безопасные совпадения."""
     try:
@@ -389,6 +392,7 @@ def apply_recovery_matches(
             data_dir,
             execute=execute,
             limit=limit,
+            recheck_all=recheck_all,
             progress=progress if execute else None,
         )
         typer.echo(
@@ -444,10 +448,14 @@ def manual_checklist(
     missed: Annotated[Path, typer.Option(help="Текущий CSV not-added после добавления.")],
     ambiguous: Annotated[Path, typer.Option(help="CSV повторного поиска спорных.")],
     recovery: Annotated[Path, typer.Option(help="CSV повторного поиска ненайденных.")],
+    output: Annotated[
+        Path | None, typer.Option(help="Новый CSV; существующий файл не перезаписывается.")
+    ] = None,
 ) -> None:
     """Сохранить отдельный список песен для ручного поиска в Apple Music."""
     try:
-        output = Settings().data_dir / f"manual-checklist-{missed.stem.removeprefix('not-added-')}.csv"
+        if output is None:
+            output = Settings().data_dir / f"manual-checklist-{missed.stem.removeprefix('not-added-')}.csv"
         counts = build_manual_checklist(
             load_snapshot(snapshot), missed, ambiguous, recovery, output
         )

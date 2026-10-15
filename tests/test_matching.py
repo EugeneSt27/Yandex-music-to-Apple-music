@@ -41,6 +41,13 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(result.status, "found")
         self.assertEqual(result.selected.id, "2")
 
+    def test_exact_artist_and_title_do_not_require_same_album(self):
+        track = source("Song", "Artist", "Original Album", 200_000)
+        result = decide(track, [
+            candidate("1", "Song", "Artist", "Greatest Hits", 200_000)
+        ])
+        self.assertEqual(result.status, "found")
+
     def test_transliterated_artist_and_album_choose_right_release(self):
         track = source("Снег кружится", "ВИА Пламя", "Зимняя мелодия", 252_300)
         result = decide(
@@ -90,6 +97,27 @@ class MatchingTests(unittest.TestCase):
             ],
         )
         self.assertEqual(result.status, "found")
+
+    def test_same_artist_title_and_duration_with_different_isrc_is_one_choice(self):
+        track = source("Ты знаешь, кто он", "Anacondaz", "Я тебя никогда", 225_320)
+        result = decide(track, [
+            candidate("1438577443", "Ты знаешь, кто он", "Anacondaz", "Я тебя никогда",
+                      225_320, "RUB861800138"),
+            candidate("1453537297", "Ты знаешь, кто он", "Anacondaz", "Я тебя никогда",
+                      225_320, "RUB861800149"),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "1438577443")
+
+    def test_dzh_artist_transliteration_finds_matching_remaster(self):
+        track = source("Дыши", "Animal ДжаZ", "AZXV", 290_500, "Remastered")
+        result = decide(track, [
+            candidate("818390893", "Дыши", "Animal Jazz", "Дыши - Single", 288_889),
+            candidate("1065445915", "Дыши (Remastered)", "Animal Jazz",
+                      "AZXV (Remastered)", 290_500),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "1065445915")
 
     def test_film_credit_does_not_change_recording_version(self):
         track = source(

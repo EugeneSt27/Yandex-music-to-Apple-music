@@ -17,7 +17,7 @@ class ReviewTests(unittest.TestCase):
                       title="Safe", artists=[Artist(name="Artist")], duration_ms=180_000),
                 Track(ref=ResourceRef(provider="yandex", kind="track", id="2"),
                       title="Live", artists=[Artist(name="Artist")], duration_ms=180_000,
-                      version="Live"),
+                      version="Acoustic"),
             ],
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -52,5 +52,5 @@ class ReviewTests(unittest.TestCase):
             with output.open(encoding="utf-8-sig", newline="") as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual([row["apple_id"] for row in rows], ["201", "202"])
-            self.assertEqual(rows[0]["source_version"], "Live")
+            self.assertEqual(rows[0]["source_version"], "Acoustic")
             self.assertEqual(rows[0]["apple_url"], "https://music.apple.com/example/201")

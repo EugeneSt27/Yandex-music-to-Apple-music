@@ -196,3 +196,33 @@ class ApplyRecoveryTests(unittest.TestCase):
             self.assertEqual(changed["changed_or_invalid_match"], 1)
             self.assertEqual(changed["ready_to_submit"], 0)
             add.assert_not_called()
+
+    def test_recheck_all_uses_current_decision_not_stale_report_status(self):
+        with self.recovery.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(
+                stream,
+                fieldnames=["yandex_id", "old_status", "new_status", "apple_id", "catalog_query"],
+            )
+            writer.writeheader()
+            for source_id in ("1", "2", "3"):
+                writer.writerow({
+                    "yandex_id": source_id, "old_status": "unresolved",
+                    "new_status": "ambiguous", "apple_id": "",
+                    "catalog_query": "Artist Other" if source_id == "3" else "Artist Found",
+                })
+        with (
+            patch("music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg", True)),
+            patch("music_transfer.pipeline.apply_recovery.web.library_catalog_ids", return_value=set()),
+            patch("music_transfer.pipeline.apply_recovery.web.add_songs_to_library") as add,
+        ):
+            ordinary, _ = apply_recovery(
+                self.snapshot, self.snapshot_bytes, self.recovery, self.credentials, self.root
+            )
+            self.assertEqual(ordinary["ready_to_submit"], 0)
+            refreshed, _ = apply_recovery(
+                self.snapshot, self.snapshot_bytes, self.recovery, self.credentials, self.root,
+                recheck_all=True,
+            )
+            self.assertEqual(refreshed["ready_to_submit"], 2)
+            self.assertEqual(refreshed["unique_ids_to_submit"], 1)
+            add.assert_not_called()
