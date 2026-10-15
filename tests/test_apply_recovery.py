@@ -70,7 +70,8 @@ class ApplyRecoveryTests(unittest.TestCase):
     def _write_recovery(self, ids):
         with self.recovery.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(
-                stream, fieldnames=["yandex_id", "new_status", "apple_id", "catalog_query"]
+                stream,
+                fieldnames=["yandex_id", "old_status", "new_status", "apple_id", "catalog_query"],
             )
             writer.writeheader()
             for source_id in ids:
@@ -78,6 +79,7 @@ class ApplyRecoveryTests(unittest.TestCase):
                 writer.writerow(
                     {
                         "yandex_id": source_id,
+                        "old_status": "unresolved",
                         "new_status": "found",
                         "apple_id": "102" if source_id == "3" else "101",
                         "catalog_query": f"Artist {title}",
@@ -151,3 +153,46 @@ class ApplyRecoveryTests(unittest.TestCase):
                 self.credentials,
                 self.root,
             )
+
+    def test_ambiguous_report_rechecks_and_never_submits_unresolved(self):
+        ambiguous = self.root / f"ambiguous-candidates-{self.run_id}.csv"
+        journal = TransferJournal(self.root / "transfer.sqlite", self.run_id)
+        journal.set("1", "ambiguous", None, "Previous match was ambiguous")
+        journal.close()
+        with ambiguous.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(
+                stream,
+                fieldnames=["yandex_id", "old_status", "new_status", "apple_id", "catalog_query"],
+            )
+            writer.writeheader()
+            writer.writerow(
+                {"yandex_id": "1", "old_status": "ambiguous", "new_status": "found",
+                 "apple_id": "101", "catalog_query": "Artist Found"}
+            )
+        with (
+            patch("music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg", True)),
+            patch("music_transfer.pipeline.apply_recovery.web.library_catalog_ids", return_value=set()),
+            patch("music_transfer.pipeline.apply_recovery.web.add_songs_to_library") as add,
+        ):
+            counts, error = apply_recovery(
+                self.snapshot, self.snapshot_bytes, ambiguous, self.credentials, self.root
+            )
+            self.assertIsNone(error)
+            self.assertEqual(counts["ready_to_submit"], 1)
+            add.assert_not_called()
+            with ambiguous.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.DictWriter(
+                    stream,
+                    fieldnames=["yandex_id", "old_status", "new_status", "apple_id", "catalog_query"],
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {"yandex_id": "1", "old_status": "ambiguous", "new_status": "found",
+                     "apple_id": "999", "catalog_query": "Artist Found"}
+                )
+            changed, _ = apply_recovery(
+                self.snapshot, self.snapshot_bytes, ambiguous, self.credentials, self.root
+            )
+            self.assertEqual(changed["changed_or_invalid_match"], 1)
+            self.assertEqual(changed["ready_to_submit"], 0)
+            add.assert_not_called()

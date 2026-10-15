@@ -97,18 +97,22 @@ def apply_recovery(
     storefront = _retry_read(lambda: web.probe(credentials)).storefront
     fingerprint = hashlib.sha256(credentials.media_user_token.encode()).hexdigest()[:12]
     run_id = hashlib.sha256(snapshot_bytes + storefront.encode() + fingerprint.encode()).hexdigest()[:12]
-    if recovery_path.stem != f"recovery-candidates-{run_id}":
+    report_kind = recovery_path.stem.removesuffix(f"-{run_id}")
+    if report_kind not in {"recovery-candidates", "ambiguous-candidates"}:
         raise TransferError("Отчёт поиска относится к другому снимку или аккаунту Apple.")
+    expected_status = "ambiguous" if report_kind == "ambiguous-candidates" else "unresolved"
     tracks = _tracks(snapshot)
     tracks_by_id = {track.ref.id: track for track in tracks}
     with recovery_path.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    required = {"yandex_id", "new_status", "apple_id", "catalog_query"}
+    required = {"yandex_id", "old_status", "new_status", "apple_id", "catalog_query"}
     if not rows or not required.issubset(rows[0]):
         raise TransferError("Отчёт повторного поиска пуст или имеет неверные столбцы.")
     ids = [row["yandex_id"] for row in rows]
     if len(ids) != len(set(ids)) or any(source_id not in tracks_by_id for source_id in ids):
         raise TransferError("Отчёт повторного поиска содержит повторные или чужие ID Яндекса.")
+    if any(row["old_status"] != expected_status for row in rows):
+        raise TransferError("Отчёт поиска содержит треки с неверным исходным статусом.")
 
     journal = TransferJournal(data_dir / "transfer.sqlite", run_id)
     cache = SearchCache(data_dir / "search-cache.sqlite")
@@ -119,13 +123,13 @@ def apply_recovery(
         ).fetchone()[0]
         if recorded != len(tracks):
             raise TransferError("Журнал переноса не соответствует снимку; запись остановлена.")
-        unresolved = {
+        remaining = {
             track.ref.id
             for track in tracks
-            if (entry := journal.get(track.ref.id)) and entry[0] == "unresolved"
+            if (entry := journal.get(track.ref.id)) and entry[0] == expected_status
         }
-        if not unresolved.issubset(ids):
-            raise TransferError("Отчёт повторного поиска неполон: в нём нет части нерешённых треков.")
+        if not remaining.issubset(ids):
+            raise TransferError("Отчёт повторного поиска неполон: в нём нет части выбранных треков.")
 
         safe: list[tuple[str, str]] = []
         for row in rows:
@@ -152,7 +156,7 @@ def apply_recovery(
                 counts["already_added"] += 1
             elif entry and entry[0] in {"submitted", "pending", "uncertain", "write_error"}:
                 counts["awaiting_or_error"] += 1
-            elif entry and entry[0] == "unresolved":
+            elif entry and entry[0] == expected_status:
                 safe.append((source_id, decision.selected.id))
             else:
                 counts["unexpected_journal_status"] += 1

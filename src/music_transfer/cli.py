@@ -17,6 +17,7 @@ from music_transfer.pipeline.pilot import (
     select_playlist,
 )
 from music_transfer.pipeline.recovery import run_recovery
+from music_transfer.pipeline.review import build_review
 from music_transfer.pipeline.sample import QUOTAS, select_sample
 from music_transfer.providers.apple.web import authenticate, load_credentials, probe
 from music_transfer.providers.yandex.adapter import YandexSource
@@ -347,7 +348,7 @@ def retry_missing(
 
 @app.command()
 def apply_recovery_matches(
-    recovery: Annotated[Path, typer.Option(help="Полный CSV команды retry-missing.")],
+    recovery: Annotated[Path, typer.Option(help="Полный CSV команды retry-missing, включая --only-ambiguous.")],
     snapshot: Annotated[
         Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
     ] = None,
@@ -393,7 +394,9 @@ def apply_recovery_matches(
             f"Повторный поиск: можно отправить {counts['ready_to_submit']} исходных треков "
             f"({counts['unique_ids_to_submit']} разных ID Apple); "
             f"уже в библиотеке: {counts['already_in_library']}; "
-            f"оставлено для проверки: {counts['needs_review'] + counts['changed_or_invalid_match']}."
+            f"спорных/без совпадения: {counts['not_found_or_ambiguous']}; "
+            f"строгую проверку не прошли: "
+            f"{counts['needs_review'] + counts['changed_or_invalid_match']}."
         )
         if execute:
             typer.echo(
@@ -405,6 +408,30 @@ def apply_recovery_matches(
                 typer.echo(f"Проверка библиотеки не завершилась: {verification_error}", err=True)
         else:
             typer.echo("Это предварительный просмотр: библиотека и журнал не изменены.")
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def review_ambiguous(
+    candidates: Annotated[Path, typer.Option(help="CSV команды retry-missing --only-ambiguous.")],
+    snapshot: Annotated[Path, typer.Option(help="JSON-снимок Яндекса для этого переноса.")],
+    storefront: Annotated[str, typer.Option(help="Регион каталога Apple, например kg.")] = "kg",
+) -> None:
+    """Составить офлайн-таблицу спорных записей с тремя вариантами Apple."""
+    try:
+        data_dir = Settings().data_dir
+        output = data_dir / f"ambiguous-review-{candidates.stem.removeprefix('ambiguous-candidates-')}.csv"
+        counts = build_review(
+            load_snapshot(snapshot), candidates, data_dir / "search-cache.sqlite", output,
+            storefront=storefront,
+        )
+        typer.echo(
+            f"Для ручной проверки: {counts['needs_review']}; "
+            f"прошли строгую проверку: {counts['automatic']}. Файл: {output.resolve()}"
+        )
+        typer.echo("Библиотека Apple Music и журнал переноса не изменены.")
     except (TransferError, OSError, ValueError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
