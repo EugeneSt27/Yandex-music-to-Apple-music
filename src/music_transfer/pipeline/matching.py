@@ -13,6 +13,17 @@ def normalized(value: str | None) -> str:
     return re.sub(r"[^\w]+", " ", value).strip()
 
 
+def title_key(value: str | None) -> str:
+    title = re.sub(
+        r"\s*[([]\s*(?:ost\b|из серии\b|из фильма\b|music from\b|from the\b)"
+        r"[^)\]]*[)\]]$",
+        "",
+        value or "",
+        flags=re.IGNORECASE,
+    )
+    return normalized(title).replace("ё", "е")
+
+
 def latin_key(value: str | None) -> str:
     value = unicodedata.normalize("NFKD", value or "").casefold()
     value = "".join(character for character in value if not unicodedata.combining(character))
@@ -57,9 +68,31 @@ CYRILLIC_TO_LATIN = str.maketrans(
     }
 )
 
+TITLE_REASONS = frozenset({
+    "title matches", "title and source version match", "title and featured artist match",
+    "title is close on same album", "ISRC matches",
+})
+
 
 def artist_key(value: str) -> str:
-    return re.sub(r"^(gruppa|the)\s+", "", latin_key(value))
+    key = re.sub(r"^(gruppa|the)\s+", "", latin_key(value))
+    # Catalog credits often use an established English stage name instead of
+    # transliterating the Cyrillic spelling used by Yandex.
+    aliases = {
+        "khaski": "husky",
+        "splin": "splean",
+        "delfin": "dolphin",
+        "affinazh": "affinage",
+        "maks korzh": "max korzh",
+        "antokha ms": "antoha mc",
+        "vremya i steklo": "vremya steklo",
+        "aleksey shelygin": "alexey shelygin",
+        "meyti": "maite",
+    }
+    for source, destination in aliases.items():
+        if key == source or key.startswith(source + " "):
+            return destination + key[len(source):]
+    return key
 
 
 def version_requires_confirmation(version: str | None) -> bool:
@@ -142,7 +175,7 @@ def same_recording(left: MatchCandidate, right: MatchCandidate) -> bool:
     if left.isrc and right.isrc and left.isrc.casefold() == right.isrc.casefold():
         return True
     return (
-        normalized(left.title) == normalized(right.title)
+        title_key(left.title) == title_key(right.title)
         and artist_key(left.artist) == artist_key(right.artist)
         and left.duration_ms is not None
         and right.duration_ms is not None
@@ -152,7 +185,8 @@ def same_recording(left: MatchCandidate, right: MatchCandidate) -> bool:
 
 def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecision:
     candidates = sorted(
-        (_score(track, value) for value in raw_candidates), key=lambda item: -item.score
+        (_score(track, value) for value in raw_candidates),
+        key=lambda item: (not bool(TITLE_REASONS.intersection(item.reasons)), -item.score),
     )
     source = {
         "id": track.ref.id,
@@ -193,7 +227,8 @@ def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecisi
             "ISRC matches",
         )
     )
-    if best.score < 60 or not has_identity_evidence:
+    has_title_evidence = bool(TITLE_REASONS.intersection(best.reasons))
+    if best.score < 60 or not has_identity_evidence or not has_title_evidence:
         return MatchDecision(
             source, "unresolved", "No plausible catalog candidate", None, candidates
         )
@@ -259,7 +294,7 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
     if track.isrc and isrc and track.isrc.casefold() == str(isrc).casefold():
         score += 100
         reasons.append("ISRC matches")
-    if normalized(track.title) == normalized(title):
+    if title_key(track.title) == title_key(title):
         score += 45
         reasons.append("title matches")
     elif track.version and normalized(
@@ -268,8 +303,7 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
         score += 60
         reasons.append("title and source version match")
     elif (
-        (credited_artists_match or bool(track.version and version_confirmed(track.version, title, artist)))
-        and primary_match
+        primary_match
         and difference is not None
         and difference <= 5_000
         and normalized(title).startswith(normalized(track.title) + " feat ")
@@ -298,10 +332,10 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
         reasons.append("album matches")
     if difference is not None:
         if difference <= 2_000:
-            score += 15
+            score += 50
             reasons.append("duration within 2 seconds")
         elif difference <= 5_000:
-            score += 10
+            score += 45
             reasons.append("duration within 5 seconds")
         elif difference <= 15_000:
             score += 3

@@ -61,6 +61,65 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(result.status, "found")
         self.assertEqual(result.selected.id, "2")
 
+    def test_established_english_stage_name_matches_cyrillic_credit(self):
+        track = source("Душа", "Хаски", "Новый альбом", 275_170)
+        result = decide(track, [
+            candidate("1856227388", "Душа", "Husky", "Other release", 275_171),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_stage_name_alias_does_not_admit_wrong_song(self):
+        track = source("Душа", "Хаски", "Новый альбом", 275_170)
+        result = decide(track, [
+            candidate("other", "Танцы на снегу", "Husky", "Other release", 275_171),
+        ])
+        self.assertEqual(result.status, "unresolved")
+
+    def test_near_duration_outweighs_album_on_same_title_and_artist(self):
+        track = source("In My Life", "The Rasmus", "Dead Letters", 242_040)
+        result = decide(track, [
+            candidate("wrong", "In My Life", "The Rasmus", "Dead Letters", 221_333),
+            candidate("right", "In My Life", "The Rasmus", "Other release", 242_040),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "right")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_unlisted_feature_in_apple_title_matches_primary_artist_and_duration(self):
+        track = source("Виски", "Би-2", "Горизонт событий", 197_870)
+        result = decide(track, [
+            candidate("1", "Виски (feat. John Grant)", "Bi-2", "Different album", 197_880),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_different_song_with_same_duration_cannot_outrank_title_match(self):
+        track = source("Pressure", "Billy Joel", "Album", 364_670)
+        result = decide(track, [
+            candidate("wrong", "New York State of Mind", "Billy Joel", "Other", 364_670),
+            candidate("title", "Pressure", "Billy Joel", "Other", 277_267),
+        ])
+        self.assertEqual(result.candidates[0].id, "title")
+        self.assertNotEqual(result.status, "found")
+
+    def test_series_note_uses_song_title_and_duration(self):
+        track = source("Бабочка моя (OST Бабочка)", "Смешарики", "Бабочка", 120_210)
+        result = decide(track, [
+            candidate("1", 'Бабочка моя (Из серии "Бабочка")', "Смешарики", "Бабочка",
+                      120_215),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_russian_yo_spelling_is_same_title(self):
+        track = source("Это пройдет", "Порнофильмы", "Album", 236_080)
+        result = decide(track, [
+            candidate("1", "Это пройдёт", "Pornofilmy", "Other", 236_027),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertTrue(_safe_match(track, result.selected))
+
     def test_duration_mismatch_keeps_match_for_review(self):
         track = source("Последний час декабря", "Секрет", "Секрет", 241_680)
         result = decide(
