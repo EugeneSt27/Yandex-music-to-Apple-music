@@ -10,6 +10,7 @@ from music_transfer.errors import TransferError
 from music_transfer.pipeline.apply_recovery import apply_recovery
 from music_transfer.pipeline.export import load_snapshot, save_snapshot
 from music_transfer.pipeline.importing import run_transfer
+from music_transfer.pipeline.manual_checklist import build_manual_checklist
 from music_transfer.pipeline.pilot import (
     run_pilot,
     save_report,
@@ -432,6 +433,29 @@ def review_ambiguous(
             f"прошли строгую проверку: {counts['automatic']}. Файл: {output.resolve()}"
         )
         typer.echo("Библиотека Apple Music и журнал переноса не изменены.")
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def manual_checklist(
+    snapshot: Annotated[Path, typer.Option(help="JSON-снимок Яндекса для переноса.")],
+    missed: Annotated[Path, typer.Option(help="Текущий CSV not-added после добавления.")],
+    ambiguous: Annotated[Path, typer.Option(help="CSV повторного поиска спорных.")],
+    recovery: Annotated[Path, typer.Option(help="CSV повторного поиска ненайденных.")],
+) -> None:
+    """Сохранить отдельный список песен для ручного поиска в Apple Music."""
+    try:
+        output = Settings().data_dir / f"manual-checklist-{missed.stem.removeprefix('not-added-')}.csv"
+        counts = build_manual_checklist(
+            load_snapshot(snapshot), missed, ambiguous, recovery, output
+        )
+        typer.echo(
+            f"Ручной поиск: спорных {counts['ambiguous']}, без совпадения "
+            f"{counts['unresolved']}; всего {sum(counts.values())}. Файл: {output.resolve()}"
+        )
+        typer.echo("Ожидающие подтверждения и уже добавленные песни в список не включены.")
     except (TransferError, OSError, ValueError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
