@@ -4,7 +4,6 @@ from typing import Any
 
 from music_transfer.errors import TransferError
 from music_transfer.models import Album, Artist, Playlist, ResourceRef, Snapshot, Track
-from music_transfer.ports import Capabilities
 
 ProgressCallback = Callable[[str, int, int | None], None]
 
@@ -47,10 +46,6 @@ def require(value: Any, label: str) -> Any:
 
 
 class YandexSource:
-    name = "yandex"
-    # Account access is verified by probe, not assumed from the SDK's presence.
-    capabilities = Capabilities()
-
     def __init__(self, token: str):
         self._token = token
 
@@ -62,9 +57,7 @@ class YandexSource:
             from yandex_music import Client
 
             client = Client(self._token).init()
-            snapshot = export_client(client, progress)
-            self.capabilities = Capabilities(read_library=True)
-            return snapshot
+            return export_client(client, progress)
         except TransferError:
             raise
         except Exception:  # noqa: BLE001 - Do not expose raw SDK/network responses.
