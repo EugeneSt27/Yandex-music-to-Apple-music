@@ -122,6 +122,16 @@ def _tracks(snapshot: Snapshot) -> list[Track]:
     return list({track.ref.id: track for track in snapshot.liked_tracks}.values())
 
 
+def transfer_run_id(
+    snapshot_bytes: bytes,
+    storefront: str,
+    credentials: web.AppleWebCredentials,
+) -> str:
+    """Bind progress to one snapshot, Apple storefront and signed-in account."""
+    material = snapshot_bytes + storefront.encode() + credentials.account_fingerprint().encode()
+    return hashlib.sha256(material).hexdigest()[:12]
+
+
 def _confirm(journal: TransferJournal, credentials: web.AppleWebCredentials) -> str | None:
     awaiting = journal.awaiting_confirmation()
     if not awaiting:
@@ -147,8 +157,7 @@ def run_transfer(
 ) -> tuple[Path, Counter[str], str | None]:
     """Transfer liked songs in chunks, recording every decision and every POST attempt."""
     storefront = _retry_read(lambda: web.probe(credentials)).storefront
-    fingerprint = hashlib.sha256(credentials.media_user_token.encode()).hexdigest()[:12]
-    run_id = hashlib.sha256(snapshot_bytes + storefront.encode() + fingerprint.encode()).hexdigest()[:12]
+    run_id = transfer_run_id(snapshot_bytes, storefront, credentials)
     tracks = _tracks(snapshot)
     journal = TransferJournal(data_dir / "transfer.sqlite", run_id)
     cache = SearchCache(data_dir / "search-cache.sqlite")
@@ -161,6 +170,24 @@ def run_transfer(
     try:
         write_not_added(tracks, journal, output)
         verification_error = _confirm(journal, credentials)
+        present = _retry_read(lambda: web.library_catalog_ids(credentials))
+        historical_added: dict[str, str] = {}
+        for source_id, apple_id in journal.connection.execute(
+            "SELECT source_id, apple_id FROM song_transfer "
+            "WHERE run_id != ? AND status = 'added' AND apple_id IS NOT NULL "
+            "ORDER BY updated_at DESC",
+            (run_id,),
+        ):
+            if apple_id in present:
+                historical_added.setdefault(source_id, apple_id)
+        submitted_ids = {
+            row[0] for row in journal.connection.execute(
+                "SELECT DISTINCT apple_id FROM song_transfer "
+                "WHERE run_id = ? AND status IN ('submitted', 'uncertain', 'pending') "
+                "AND apple_id IS NOT NULL",
+                (run_id,),
+            )
+        }
         for start in range(0, len(selected), BATCH_SIZE):
             batch = selected[start : start + BATCH_SIZE]
             candidates_by_track: dict[str, list[dict[str, object]]] = {}
@@ -168,6 +195,12 @@ def run_transfer(
                 source_id = track.ref.id
                 existing = journal.get(source_id)
                 if existing and existing[0] in FINAL_STATUSES | {"pending"}:
+                    continue
+                if existing is None and source_id in historical_added:
+                    journal.set(
+                        source_id, "added", historical_added[source_id],
+                        "Подтверждено по предыдущему переносу и текущей библиотеке Apple Music",
+                    )
                     continue
                 term = search_term(track)
                 candidates = cache.get(storefront, term)
@@ -230,8 +263,13 @@ def run_transfer(
                 decision = decide(track, candidates)
                 if decision.status == "found" and decision.selected:
                     apple_id = decision.selected.id
-                    journal.set(source_id, "ready", apple_id, "Совпадение найдено")
-                    to_add.append((source_id, apple_id))
+                    if apple_id in present:
+                        journal.set(source_id, "added", apple_id, "Уже найдено в библиотеке Apple Music")
+                    elif apple_id in submitted_ids:
+                        journal.set(source_id, "submitted", apple_id, "ID Apple уже отправлен в этом переносе")
+                    else:
+                        journal.set(source_id, "ready", apple_id, "Совпадение найдено")
+                        to_add.append((source_id, apple_id))
                 else:
                     status = "unresolved" if not candidates else decision.status
                     reasons = {
@@ -248,8 +286,16 @@ def run_transfer(
                     journal.set(source_id, status, None, reason)
             offset = 0
             while offset < len(to_add):
-                group = to_add[offset : offset + (1 if first_write else WRITE_BATCH_SIZE)]
-                offset += len(group)
+                requested = to_add[offset : offset + (1 if first_write else WRITE_BATCH_SIZE)]
+                offset += len(requested)
+                group = []
+                for source_id, apple_id in requested:
+                    if apple_id in submitted_ids:
+                        journal.set(source_id, "submitted", apple_id, "ID Apple уже отправлен в этом переносе")
+                    else:
+                        group.append((source_id, apple_id))
+                if not group:
+                    continue
                 for source_id, apple_id in group:
                     journal.set(source_id, "pending", apple_id, "Отправка в Apple Music начата")
                 try:
@@ -266,6 +312,7 @@ def run_transfer(
                     first_write = False
                     for source_id, apple_id in group:
                         journal.set(source_id, "submitted", apple_id, "Apple Music принял запрос; ожидается проверка")
+                        submitted_ids.add(apple_id)
             write_not_added(tracks, journal, output)
             if progress:
                 progress(min(start + len(batch), len(selected)), len(selected), journal.counts(tracks))

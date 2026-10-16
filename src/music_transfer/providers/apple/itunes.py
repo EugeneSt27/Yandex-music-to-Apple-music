@@ -7,7 +7,9 @@ from music_transfer.errors import TransferError
 ITUNES_SEARCH = "https://itunes.apple.com/search"
 
 
-def search_songs(client: httpx.Client, country: str, term: str) -> list[dict[str, object]]:
+def search_songs(
+    client: httpx.Client, country: str, term: str, limit: int = 10
+) -> list[dict[str, object]]:
     """Find candidate IDs. An HTTP error must never look like an empty search."""
     try:
         response = client.get(
@@ -17,7 +19,7 @@ def search_songs(client: httpx.Client, country: str, term: str) -> list[dict[str
                 "media": "music",
                 "entity": "song",
                 "term": term,
-                "limit": 10,
+                "limit": limit,
             },
         )
         response.raise_for_status()

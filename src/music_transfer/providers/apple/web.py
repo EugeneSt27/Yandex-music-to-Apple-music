@@ -5,9 +5,10 @@ kept in the OS keyring and never formatted into exceptions or console output.
 """
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -22,10 +23,10 @@ WEB_API_HOSTS = frozenset({"amp-api.music.apple.com", "amp-api-edge.media.apple.
 KEYRING_NAME = "apple-web-credentials"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class AppleWebCredentials:
-    authorization: str
-    media_user_token: str
+    authorization: str = field(repr=False)
+    media_user_token: str = field(repr=False)
 
     def headers(self) -> dict[str, str]:
         return {
@@ -34,11 +35,14 @@ class AppleWebCredentials:
             "Origin": "https://music.apple.com",
         }
 
+    def account_fingerprint(self) -> str:
+        """Return a non-secret identifier for account-specific local journals."""
+        return hashlib.sha256(self.media_user_token.encode()).hexdigest()[:12]
+
 
 @dataclass(frozen=True)
 class AppleProbe:
     storefront: str
-    library_access: bool
 
 
 def credentials_from_headers(headers: Mapping[str, str]) -> AppleWebCredentials | None:
@@ -52,7 +56,15 @@ def credentials_from_headers(headers: Mapping[str, str]) -> AppleWebCredentials 
 
 
 def save_credentials(credentials: AppleWebCredentials) -> None:
-    save_token(KEYRING_NAME, json.dumps(credentials.__dict__))
+    save_token(
+        KEYRING_NAME,
+        json.dumps(
+            {
+                "authorization": credentials.authorization,
+                "media_user_token": credentials.media_user_token,
+            }
+        ),
+    )
 
 
 def load_credentials() -> AppleWebCredentials | None:
@@ -128,20 +140,22 @@ def probe(credentials: AppleWebCredentials) -> AppleProbe:
             library_response = client.get(f"{AMP_API}/v1/me/library/playlists", params={"limit": 1})
             library_response.raise_for_status()
             library_response.json()
-        return AppleProbe(storefront=storefront, library_access=True)
+        return AppleProbe(storefront=storefront)
     except (httpx.HTTPError, KeyError, TypeError, ValueError):
         raise TransferError(
             "Не удалось проверить Apple Music. Выполните auth-apple заново и проверьте соединение."
         ) from None
 
 
-def search_songs(credentials: AppleWebCredentials, storefront: str, term: str) -> list[dict[str, object]]:
+def search_songs(
+    credentials: AppleWebCredentials, storefront: str, term: str, limit: int = 10
+) -> list[dict[str, object]]:
     """Read catalog candidates only; network failures are never empty results."""
     try:
         with httpx.Client(headers=credentials.headers(), timeout=20.0) as client:
             response = client.get(
                 f"{AMP_API}/v1/catalog/{storefront}/search",
-                params={"term": term, "types": "songs", "limit": 10},
+                params={"term": term, "types": "songs", "limit": limit},
             )
             response.raise_for_status()
             values = response.json().get("results", {}).get("songs", {}).get("data", [])

@@ -1,7 +1,6 @@
 """Validate and import high-confidence recovery matches without reposting uncertain writes."""
 
 import csv
-import hashlib
 import re
 import time
 from collections import Counter, defaultdict
@@ -10,6 +9,8 @@ from pathlib import Path
 
 from music_transfer.errors import TransferError
 from music_transfer.models import Snapshot, Track
+from music_transfer.pipeline.deep_search import deep_candidates
+from music_transfer.pipeline.discovery import has_discovery_search, verified_candidates
 from music_transfer.pipeline.importing import (
     WRITE_BATCH_SIZE,
     TransferJournal,
@@ -17,9 +18,10 @@ from music_transfer.pipeline.importing import (
     _retry_read,
     _tracks,
     report_path,
+    transfer_run_id,
     write_not_added,
 )
-from music_transfer.pipeline.matching import decide, normalized
+from music_transfer.pipeline.matching import decide, decide_alternative, normalized
 from music_transfer.pipeline.pilot import SearchCache, search_term
 from music_transfer.pipeline.recovery import catalog_term
 from music_transfer.providers.apple import web
@@ -65,14 +67,20 @@ def _safe_match(track: Track, candidate) -> bool:
 
 def _validated_candidates(track: Track, cache: SearchCache, storefront: str):
     direct = cache.get_apple_search(storefront, catalog_term(track))
-    if direct is None:
+    if direct is None and not has_discovery_search(cache.connection, track, storefront):
         raise TransferError("Кэш прямого поиска Apple неполон; повторите retry-missing.")
     by_id: dict[str, dict[str, object]] = {}
     for item in cache.get(storefront, search_term(track)) or []:
         cached, song = cache.get_apple_lookup(storefront, str(item["id"]))
         if cached and song is not None:
             by_id[str(song["id"])] = song
-    by_id.update({str(song["id"]): song for song in direct})
+    by_id.update({str(song["id"]): song for song in direct or []})
+    by_id.update({str(song["id"]): song for song in verified_candidates(
+        cache.connection, track, storefront
+    )})
+    by_id.update({str(song["id"]): song for song in deep_candidates(
+        cache.connection, track, storefront
+    )})
     return list(by_id.values())
 
 
@@ -86,6 +94,7 @@ def apply_recovery(
     execute: bool = False,
     limit: int | None = None,
     recheck_all: bool = False,
+    allow_alternates: bool = False,
     progress: Callable[[int, int, Counter[str]], None] | None = None,
 ) -> tuple[Counter[str], str | None]:
     """Preview or add safe matches from a complete recovery report.
@@ -94,14 +103,31 @@ def apply_recovery(
     transfer journal ties the snapshot to the Apple account and prevents reposts.
     """
     storefront = _retry_read(lambda: web.probe(credentials)).storefront
-    fingerprint = hashlib.sha256(credentials.media_user_token.encode()).hexdigest()[:12]
-    run_id = hashlib.sha256(snapshot_bytes + storefront.encode() + fingerprint.encode()).hexdigest()[:12]
+    run_id = transfer_run_id(snapshot_bytes, storefront, credentials)
     report_kind = recovery_path.stem.removesuffix(f"-{run_id}")
-    if report_kind not in {"recovery-candidates", "ambiguous-candidates"}:
+    expected_by_report = {
+        "recovery-candidates": "unresolved",
+        "ambiguous-candidates": "ambiguous",
+        "discovery-unresolved": "unresolved",
+        "discovery-ambiguous": "ambiguous",
+    }
+    if report_kind not in expected_by_report:
         raise TransferError("Отчёт поиска относится к другому снимку или аккаунту Apple.")
-    expected_status = "ambiguous" if report_kind == "ambiguous-candidates" else "unresolved"
+    expected_status = expected_by_report[report_kind]
     tracks = _tracks(snapshot)
     tracks_by_id = {track.ref.id: track for track in tracks}
+    preferred_ids: dict[str, str] = {}
+    choices_path = data_dir / "alternate-choices.csv"
+    if allow_alternates and choices_path.exists():
+        with choices_path.open(encoding="utf-8-sig", newline="") as stream:
+            choice_rows = list(csv.DictReader(stream))
+        choice_source_ids = [row.get("yandex_id") for row in choice_rows]
+        if any(not row.get("yandex_id") or not row.get("apple_id")
+               or row["yandex_id"] not in tracks_by_id for row in choice_rows) or (
+                   len(choice_source_ids) != len(set(choice_source_ids))
+               ):
+            raise TransferError("Файл alternate-choices.csv содержит неверный или повторный ID.")
+        preferred_ids = {row["yandex_id"]: row["apple_id"] for row in choice_rows}
     with recovery_path.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     required = {"yandex_id", "old_status", "new_status", "apple_id", "catalog_query"}
@@ -149,14 +175,18 @@ def apply_recovery(
             track = tracks_by_id[source_id]
             if row["catalog_query"] != catalog_term(track):
                 raise TransferError("Поисковый запрос в отчёте не соответствует снимку Яндекса.")
-            decision = decide(track, _validated_candidates(track, cache, storefront))
+            candidates = _validated_candidates(track, cache, storefront)
+            decision = (
+                decide_alternative(track, candidates, preferred_ids.get(source_id))
+                if allow_alternates else decide(track, candidates)
+            )
             if decision.status != "found" or decision.selected is None:
                 counts["not_found_or_ambiguous"] += 1
                 continue
             if not recheck_all and decision.selected.id != row["apple_id"]:
                 counts["changed_or_invalid_match"] += 1
                 continue
-            if not _safe_match(track, decision.selected):
+            if not allow_alternates and not _safe_match(track, decision.selected):
                 counts["needs_review"] += 1
                 continue
             safe.append((source_id, decision.selected.id))

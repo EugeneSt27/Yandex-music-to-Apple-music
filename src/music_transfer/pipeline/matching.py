@@ -72,6 +72,11 @@ TITLE_REASONS = frozenset({
     "title matches", "title and source version match", "title and featured artist match",
     "title is close on same album", "ISRC matches",
 })
+ARTIST_REASONS = frozenset({
+    "artist matches", "artist transliteration matches",
+    "artist transliteration is close", "primary artist matches",
+    "credited artists match", "ISRC matches",
+})
 
 
 def artist_key(value: str) -> str:
@@ -110,10 +115,20 @@ def version_confirmed(version: str, candidate_title: str, candidate_artist: str)
     expected = latin_key(version)
     if expected in context:
         return True
-    if expected.startswith("feat "):
-        guest_words = set(expected.split()) - {"feat", "of"}
-        return bool(guest_words) and guest_words.issubset(set(context.split()))
-    return False
+    for clause in version.split(";"):
+        words = latin_key(clause).split()
+        if not words:
+            continue
+        if words[0] == "feat":
+            guest_words = set(words[1:]) - {"of"}
+            if not guest_words or not guest_words.issubset(set(context.split())):
+                return False
+        elif "feat" in words or any(word in words for word in (
+            "live", "acoustic", "remix", "instrumental", "demo", "slowed",
+            "sped", "karaoke", "cover",
+        )) and not set(words).issubset(set(context.split())):
+            return False
+    return True
 
 
 def artist_score(source: str, destination: str) -> tuple[int, str] | None:
@@ -186,7 +201,11 @@ def same_recording(left: MatchCandidate, right: MatchCandidate) -> bool:
 def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecision:
     candidates = sorted(
         (_score(track, value) for value in raw_candidates),
-        key=lambda item: (not bool(TITLE_REASONS.intersection(item.reasons)), -item.score),
+        key=lambda item: (
+            not bool(TITLE_REASONS.intersection(item.reasons)),
+            not bool(ARTIST_REASONS.intersection(item.reasons)),
+            -item.score,
+        ),
     )
     source = {
         "id": track.ref.id,
@@ -258,6 +277,88 @@ def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecisi
     return MatchDecision(source, "ambiguous", reason, None, candidates)
 
 
+def decide_alternative(
+    track: Track, raw_candidates: list[dict[str, object]], preferred_id: str | None = None
+) -> MatchDecision:
+    """Choose the same song and performer when a different edition is acceptable.
+
+    Duration is deliberately not evidence here: live albums and radio edits can
+    differ substantially. A conflicting remix or an unspecified guest choice
+    remains for review.
+    """
+    original = decide(track, raw_candidates)
+    title_reasons = {"title matches", "title and featured artist match",
+                     "title and source version match", "ISRC matches"}
+    source_context = normalized(f"{track.title} {track.version or ''}")
+    source_words = set(source_context.split())
+    protected_versions = {"remix", "acoustic", "instrumental", "demo", "slowed",
+                          "sped", "karaoke"}
+    options = []
+    for candidate in original.candidates:
+        reasons = set(candidate.reasons)
+        if not reasons.intersection(title_reasons) or not reasons.intersection(ARTIST_REASONS):
+            continue
+        if len(track.artists) <= 1 and reasons.intersection(ARTIST_REASONS) == {
+            "primary artist matches"
+        }:
+            continue
+        destination_context = normalized(candidate.title)
+        destination_words = set(destination_context.split())
+        if any(word in source_words and word not in destination_words
+               for word in protected_versions):
+            continue
+        if any(word in destination_words and word not in source_words
+               for word in protected_versions):
+            continue
+        if len(track.artists) > 1 and not reasons.intersection({
+            "featured artists match", "credited artists match",
+            "source featured artist matches", "artist matches",
+        }):
+            continue
+        options.append(candidate)
+    if not options:
+        return original
+
+    if preferred_id is not None:
+        chosen = next((item for item in options if item.id == preferred_id), None)
+        if chosen is None:
+            return MatchDecision(original.source, "ambiguous",
+                                 "Preferred Apple ID failed identity checks", None,
+                                 original.candidates)
+        return MatchDecision(original.source, "found", "User chose this catalog version",
+                             chosen, original.candidates)
+
+    def featured_guest(candidate: MatchCandidate) -> str:
+        match = re.search(r"\bfeat\.?\s+([^\])]+)", candidate.title, re.IGNORECASE)
+        return latin_key(match.group(1)) if match else ""
+
+    guests = {guest for item in options if (guest := featured_guest(item))}
+    if len(guests) > 1 and len(track.artists) <= 1 and "feat" not in source_words:
+        options = [item for item in options if not featured_guest(item)]
+        if not options:
+            return MatchDecision(original.source, "ambiguous",
+                                 "Multiple guest versions need a choice", None,
+                                 original.candidates)
+
+    def rank(candidate: MatchCandidate) -> tuple[int, int, int, int]:
+        reasons = set(candidate.reasons)
+        guest_evidence = int(bool(reasons.intersection({
+            "featured artists match", "source featured artist matches",
+            "credited artists match",
+        })))
+        album_evidence = int("album matches" in reasons)
+        delta = (abs(track.duration_ms - candidate.duration_ms)
+                 if track.duration_ms is not None and candidate.duration_ms is not None
+                 else 1_000_000)
+        return (guest_evidence, album_evidence,
+                int("title matches" in reasons), -delta)
+
+    selected = max(options, key=rank)
+    return MatchDecision(original.source, "found",
+                         "Same song and performer; alternate version allowed",
+                         selected, original.candidates)
+
+
 def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
     title = str(value.get("title") or "")
     artist = str(value.get("artist") or "")
@@ -327,6 +428,20 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
     elif credited_artists_match:
         score += 35
         reasons.append("credited artists match")
+    if primary_match and credited_artists_match:
+        # A featured credit distinguishes otherwise identical titles, such as
+        # two versions of a song with different guests. The primary artist was
+        # already scored above; this rewards evidence for the remaining credits.
+        score += 15
+        reasons.append("featured artists match")
+    if track.version:
+        for clause in track.version.split(";"):
+            words = latin_key(clause).split()
+            if words and words[0] == "feat":
+                guest_words = set(words[1:]) - {"of"}
+                if guest_words and guest_words.issubset(set(candidate_context.split())):
+                    score += 40
+                    reasons.append("source featured artist matches")
     if album_match:
         score += 25
         reasons.append("album matches")

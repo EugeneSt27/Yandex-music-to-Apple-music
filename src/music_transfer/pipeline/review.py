@@ -11,6 +11,8 @@ from pathlib import Path
 from music_transfer.errors import TransferError
 from music_transfer.models import Snapshot, Track
 from music_transfer.pipeline.apply_recovery import _safe_match
+from music_transfer.pipeline.deep_search import deep_candidates
+from music_transfer.pipeline.discovery import verified_candidates
 from music_transfer.pipeline.matching import decide
 from music_transfer.pipeline.pilot import search_term
 from music_transfer.pipeline.recovery import catalog_term
@@ -26,8 +28,6 @@ def _candidates(connection: sqlite3.Connection, track: Track, storefront: str):
         connection, "SELECT result_json FROM apple_search WHERE storefront = ? AND term = ?",
         storefront, catalog_term(track),
     )
-    if direct is None:
-        raise TransferError("Кэш поиска Apple неполон; повторите retry-missing --only-ambiguous.")
     by_id = {}
     itunes = _cached(
         connection, "SELECT result_json FROM itunes_search WHERE country = ? AND term = ?",
@@ -41,7 +41,13 @@ def _candidates(connection: sqlite3.Connection, track: Track, storefront: str):
         )
         if song:
             by_id[str(song["id"])] = song
-    by_id.update({str(song["id"]): song for song in direct})
+    by_id.update({str(song["id"]): song for song in direct or []})
+    by_id.update({str(song["id"]): song for song in verified_candidates(
+        connection, track, storefront
+    )})
+    by_id.update({str(song["id"]): song for song in deep_candidates(
+        connection, track, storefront
+    )})
     return list(by_id.values())
 
 

@@ -10,6 +10,7 @@ from music_transfer.errors import TransferError
 from music_transfer.pipeline.apply_recovery import apply_recovery
 from music_transfer.pipeline.export import load_snapshot, save_snapshot
 from music_transfer.pipeline.importing import run_transfer
+from music_transfer.pipeline.manual_apply import apply_manual_review
 from music_transfer.pipeline.manual_checklist import build_manual_checklist
 from music_transfer.pipeline.pilot import (
     run_pilot,
@@ -20,6 +21,7 @@ from music_transfer.pipeline.pilot import (
 from music_transfer.pipeline.recovery import run_recovery
 from music_transfer.pipeline.review import build_review
 from music_transfer.pipeline.sample import QUOTAS, select_sample
+from music_transfer.pipeline.thorough import run_thorough_transfer
 from music_transfer.providers.apple.web import authenticate, load_credentials, probe
 from music_transfer.providers.yandex.adapter import YandexSource
 from music_transfer.storage.credentials import load_token, save_token
@@ -32,14 +34,6 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
     help="Перенос песен из Яндекс Музыки в Apple Music.",
 )
-
-
-@app.command()
-def providers() -> None:
-    """Show planned integrations, not verified API capabilities."""
-    typer.echo("yandex: экспорт реализован; проверка на аккаунте требуется")
-    typer.echo("apple: перенос любимых песен реализован через web-сессию")
-    typer.echo("spotify: future source/destination adapter")
 
 
 @app.command()
@@ -61,12 +55,7 @@ def snapshot_summary(snapshot) -> str:
 
 def read_yandex():
     try:
-        settings = Settings()
-        token = (
-            settings.yandex_token.get_secret_value()
-            if settings.yandex_token
-            else load_token("yandex")
-        )
+        token = load_token("yandex")
         if not token:
             raise TransferError("Сначала выполните auth-yandex.")
 
@@ -130,7 +119,7 @@ def export_yandex(output: Path | None = None) -> None:
 
 @app.command()
 def auth_apple() -> None:
-    """Open the dedicated local Chrome profile for Apple Music sign-in."""
+    """Войти в Apple Music через отдельное локальное окно Chrome."""
     try:
         asyncio.run(authenticate(Settings().apple_profile_dir))
         typer.echo("Apple web-сессия сохранена в системном хранилище.")
@@ -141,7 +130,7 @@ def auth_apple() -> None:
 
 @app.command()
 def probe_apple() -> None:
-    """Check Apple storefront and library access without writing data."""
+    """Проверить доступ к Apple Music без изменения медиатеки."""
     try:
         credentials = load_credentials()
         if not credentials:
@@ -254,6 +243,15 @@ def transfer_songs(
     limit: Annotated[
         int | None, typer.Option(min=1, help="Для пробного запуска: число любимых песен.")
     ] = None,
+    thorough: Annotated[
+        bool, typer.Option(help="Полный поиск вариантов, проверка каталога и безопасное добавление.")
+    ] = False,
+    allow_alternates: Annotated[
+        bool, typer.Option(help="Принять другую версию песни того же исполнителя; только с --thorough.")
+    ] = False,
+    deep_search: Annotated[
+        bool, typer.Option(help="Расширить прямой поиск в каталоге Apple; только с --thorough.")
+    ] = False,
 ) -> None:
     """Перенести любимые песни; пропуски и ошибки записать в CSV."""
     try:
@@ -268,7 +266,48 @@ def transfer_songs(
         credentials = load_credentials()
         if not credentials:
             raise TransferError("Сначала выполните auth-apple.")
+        if thorough and limit is not None:
+            raise TransferError("Для --thorough не используйте --limit: нужен полный журнал снимка.")
+        if allow_alternates and not thorough:
+            raise TransferError("--allow-alternates используется только с --thorough.")
+        if deep_search and not thorough:
+            raise TransferError("--deep-search используется только с --thorough.")
         typer.echo(f"Перенос любимых песен: {len(source.liked_tracks)} в снимке.")
+
+        if thorough:
+            output, checklist, counts = run_thorough_transfer(
+                source,
+                snapshot_bytes,
+                credentials,
+                data_dir,
+                lambda completed, total, requests: typer.echo(
+                    f"Расширенный поиск: {completed}/{total}; новых запросов iTunes: {requests}"
+                ),
+                lambda completed, total, counts: typer.echo(
+                    f"Первый проход: {completed}/{total}; подтверждено {counts['added']}; "
+                    f"спорных/без совпадения {counts['ambiguous'] + counts['unresolved']}"
+                ),
+                lambda completed, total: typer.echo(
+                    f"Первичный поиск: {completed}/{total}"
+                ),
+                lambda completed, total, available: typer.echo(
+                    f"Проверка каталога: {completed}/{total}; доступны {available}"
+                ),
+                allow_alternates=allow_alternates,
+                deep_search=deep_search,
+                deep_progress=lambda completed, total, requests: typer.echo(
+                    f"Глубокий поиск Apple: {completed}/{total}; новых запросов: {requests}"
+                ),
+            )
+            typer.echo(
+                f"Расширенный проход завершён. Запросов iTunes: {counts['itunes_requests']}; "
+                f"новых ID Apple проверено: {counts['catalog_ids_to_check']}; "
+                f"глубоких запросов Apple: {counts['deep_requests']}; "
+                f"безопасных ID отправлено: {counts['safe_matches_submitted']}."
+            )
+            typer.echo(f"Остаток: {output.resolve()}")
+            typer.echo(f"Список для ручной проверки: {checklist.resolve()}")
+            return
 
         def progress(completed: int, total: int, counts) -> None:
             typer.echo(
@@ -407,6 +446,44 @@ def apply_recovery_matches(
             typer.echo(
                 f"Отправлено разных ID: {counts['actually_submitted_ids']}; "
                 f"всего подтверждено в библиотеке: {counts['confirmed_total']}; "
+                f"ожидает подтверждения: {counts['submitted_total']}."
+            )
+            if verification_error:
+                typer.echo(f"Проверка библиотеки не завершилась: {verification_error}", err=True)
+        else:
+            typer.echo("Это предварительный просмотр: библиотека и журнал не изменены.")
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command("apply-manual-review")
+def apply_manual_review_cmd(
+    checklist: Annotated[Path, typer.Option(help="CSV manual-checklist-thorough с выбранными ссылками в manual_result.")],
+    snapshot: Annotated[Path, typer.Option(help="JSON-снимок Яндекса для этого переноса.")],
+    execute: Annotated[
+        bool, typer.Option(help="Добавить выбранные песни; без флага только показать план.")
+    ] = False,
+) -> None:
+    """Применить вручную выбранные песни Apple Music из проверочного CSV."""
+    try:
+        credentials = load_credentials()
+        if not credentials:
+            raise TransferError("Сначала выполните auth-apple в интерактивном PowerShell.")
+        counts, verification_error = apply_manual_review(
+            load_snapshot(snapshot), snapshot.read_bytes(), checklist, credentials,
+            Settings().data_dir, execute=execute,
+        )
+        typer.echo(
+            f"Выбрано: {counts['selected']}; уже обработано: {counts['already_handled']}; "
+            f"уже в библиотеке: {counts['already_in_library']}; "
+            f"готово к отправке: {counts['ready_to_submit']} исходных треков "
+            f"({counts['unique_ids_to_submit']} разных ID Apple)."
+        )
+        if execute:
+            typer.echo(
+                f"Отправлено ID Apple: {counts['submitted_ids']}; "
+                f"подтверждено всего: {counts['confirmed_total']}; "
                 f"ожидает подтверждения: {counts['submitted_total']}."
             )
             if verification_error:

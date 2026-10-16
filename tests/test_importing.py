@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from music_transfer.models import Artist, ResourceRef, Snapshot, Track
-from music_transfer.pipeline.importing import run_transfer
+from music_transfer.pipeline.importing import TransferJournal, run_transfer
 from music_transfer.providers.apple.web import AppleProbe, AppleWebCredentials
 
 
@@ -40,11 +40,12 @@ class ImportingTests(unittest.TestCase):
         ]
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch("music_transfer.pipeline.importing.web.probe", return_value=AppleProbe("kg", True)),
+            patch("music_transfer.pipeline.importing.web.probe", return_value=AppleProbe("kg")),
             patch("music_transfer.pipeline.importing.itunes.search_songs", side_effect=search) as itunes,
             patch("music_transfer.pipeline.importing.web.lookup_songs", return_value=verified),
             patch("music_transfer.pipeline.importing.web.add_songs_to_library") as add,
-            patch("music_transfer.pipeline.importing.web.library_catalog_ids", return_value={"101"}),
+            patch("music_transfer.pipeline.importing.web.library_catalog_ids",
+                  side_effect=[set(), {"101"}, {"101"}]),
             patch("music_transfer.pipeline.importing.ITUNES_INTERVAL_SECONDS", 0),
         ):
                 output, counts, error = run_transfer(source, b"snapshot", credentials, Path(directory))
@@ -73,7 +74,7 @@ class ImportingTests(unittest.TestCase):
         ]
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch("music_transfer.pipeline.importing.web.probe", return_value=AppleProbe("kg", True)),
+            patch("music_transfer.pipeline.importing.web.probe", return_value=AppleProbe("kg")),
             patch(
                 "music_transfer.pipeline.importing.itunes.search_songs",
                 return_value=[{"id": "101", "title": "Found", "artist": "Artist"}],
@@ -89,6 +90,48 @@ class ImportingTests(unittest.TestCase):
                 self.assertEqual(rows[0]["status"], "submitted")
                 run_transfer(source, b"snapshot", credentials, Path(directory))
                 add.assert_called_once_with(credentials, ["101"])
+
+    def test_new_snapshot_skips_song_already_in_apple_library(self):
+        source = Snapshot(source="yandex", liked_tracks=[song("1", "Found")])
+        credentials = AppleWebCredentials("Bearer example", "user example")
+        verified = [{
+            "id": "101", "title": "Found", "artist": "Artist",
+            "album": "Album", "duration_ms": 180_000,
+        }]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("music_transfer.pipeline.importing.web.probe", return_value=AppleProbe("kg")),
+            patch("music_transfer.pipeline.importing.itunes.search_songs",
+                  return_value=[{"id": "101", "title": "Found", "artist": "Artist"}]),
+            patch("music_transfer.pipeline.importing.web.lookup_songs", return_value=verified),
+            patch("music_transfer.pipeline.importing.web.add_songs_to_library") as add,
+            patch("music_transfer.pipeline.importing.web.library_catalog_ids",
+                  return_value={"101"}),
+        ):
+            _, counts, _ = run_transfer(source, b"new snapshot", credentials, Path(directory))
+            assert counts["added"] == 1
+            add.assert_not_called()
+
+    def test_new_snapshot_reuses_confirmed_old_decision_without_search(self):
+        source = Snapshot(source="yandex", liked_tracks=[song("1", "Found")])
+        credentials = AppleWebCredentials("Bearer example", "user example")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old = TransferJournal(root / "transfer.sqlite", "older-run")
+            old.set("1", "added", "101", "Confirmed in prior snapshot")
+            old.close()
+            with (
+                patch("music_transfer.pipeline.importing.web.probe",
+                      return_value=AppleProbe("kg")),
+                patch("music_transfer.pipeline.importing.web.library_catalog_ids",
+                      return_value={"101"}),
+                patch("music_transfer.pipeline.importing.itunes.search_songs") as search,
+                patch("music_transfer.pipeline.importing.web.add_songs_to_library") as add,
+            ):
+                _, counts, _ = run_transfer(source, b"new snapshot", credentials, root)
+            assert counts["added"] == 1
+            search.assert_not_called()
+            add.assert_not_called()
 
 
 if __name__ == "__main__":

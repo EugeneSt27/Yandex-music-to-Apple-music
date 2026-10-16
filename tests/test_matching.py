@@ -2,7 +2,7 @@ import unittest
 
 from music_transfer.models import Artist, ResourceRef, Track
 from music_transfer.pipeline.apply_recovery import _safe_match
-from music_transfer.pipeline.matching import decide
+from music_transfer.pipeline.matching import decide, decide_alternative
 
 
 def source(title: str, artist: str, album: str, duration_ms: int, version: str | None = None):
@@ -291,6 +291,98 @@ class MatchingTests(unittest.TestCase):
             [candidate("1", "Love Is a Bitch", "Tiffany Milkey", "Single", 182_625)],
         )
         self.assertEqual(result.status, "unresolved")
+
+    def test_featured_credit_breaks_tie_with_uncredited_version(self):
+        track = Track(
+            ref=ResourceRef(provider="yandex", kind="track", id="1"),
+            title="Creatures of Chaos",
+            artists=[Artist(name="The Rasmus"), Artist(name="Theory Of A Deadman")],
+            album_title="Creatures of Chaos",
+            duration_ms=200_000,
+        )
+        result = decide(track, [
+            candidate("plain", "Creatures of Chaos", "The Rasmus", "Single", 200_000),
+            candidate("featured", "Creatures of Chaos (feat. Theory of a Deadman)",
+                      "The Rasmus", "Single", 200_000),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "featured")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_source_featured_credit_outweighs_plain_album_edition(self):
+        track = source("Самый счастливый человек на Земле", "Тараканы!", "Лучшие из лучших",
+                       200_000, "feat. Anacondaz")
+        result = decide(track, [
+            candidate("plain", track.title, "Tarakany!", "Лучшие из лучших", 200_000),
+            candidate("featured", f"{track.title} (feat. Anacondaz)", "Tarakany!",
+                      "MaximumHappy II", 200_000),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "featured")
+        self.assertTrue(_safe_match(track, result.selected))
+
+    def test_unconfirmed_live_version_stays_ambiguous_with_guest_scoring(self):
+        track = source("The Lost Song", "The Cat Empire", "The Cat Empire", 200_000,
+                       "Live")
+        result = decide(track, [
+            candidate("studio", "The Lost Song", "The Cat Empire", "The Cat Empire", 200_000)
+        ])
+        self.assertEqual(result.status, "ambiguous")
+
+    def test_original_artist_ranks_above_duration_matched_cover(self):
+        track = source("Drown", "Bring Me The Horizon", "Hellfest", 253_000)
+        result = decide(track, [
+            candidate("cover", "Drown", "Twinkle Twinkle Little Rock Star",
+                      "Lullaby Covers", 252_636),
+            candidate("original", "Drown", "Bring Me The Horizon",
+                      "Drown - Single", 221_907),
+        ])
+        self.assertEqual(result.candidates[0].id, "original")
+        self.assertNotEqual(result.status, "found")
+
+    def test_alternative_mode_accepts_studio_recording_for_live_source(self):
+        track = source("The Lost Song", "The Cat Empire", "The Cat Empire",
+                       195_840, "Live")
+        result = decide_alternative(track, [
+            candidate("studio", "The Lost Song", "The Cat Empire",
+                      "The Cat Empire", 195_800),
+            candidate("live", "The Lost Song (Live)", "The Cat Empire",
+                      "Live Album", 377_000),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "studio")
+
+    def test_alternative_mode_prefers_original_artist_over_duration_matched_cover(self):
+        track = source("Drown", "Bring Me The Horizon", "Hellfest", 253_000)
+        result = decide_alternative(track, [
+            candidate("cover", "Drown", "Twinkle Twinkle Little Rock Star",
+                      "Lullaby Covers", 252_636),
+            candidate("original", "Drown", "Bring Me The Horizon",
+                      "Drown - Single", 221_907),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "original")
+
+    def test_alternative_mode_requires_choice_between_distinct_guests(self):
+        track = source("Rabiosa", "Shakira", "", 170_660)
+        songs = [
+            candidate("cata", "Rabiosa (feat. El Cata)", "Shakira",
+                      "Sale el Sol", 170_387),
+            candidate("pitbull", "Rabiosa (feat. Pitbull)", "Shakira",
+                      "Sale el Sol", 170_600),
+        ]
+        self.assertEqual(decide_alternative(track, songs).status, "ambiguous")
+        chosen = decide_alternative(track, songs, "pitbull")
+        self.assertEqual(chosen.status, "found")
+        self.assertEqual(chosen.selected.id, "pitbull")
+
+    def test_alternative_mode_does_not_replace_remix_with_plain_version(self):
+        track = source("The Way I Am", "Eminem", "Album", 250_000,
+                       "Danny Lohner Remix Version")
+        result = decide_alternative(track, [
+            candidate("plain", "The Way I Am", "Eminem", "Album", 250_000)
+        ])
+        self.assertEqual(result.status, "ambiguous")
 
 
 if __name__ == "__main__":

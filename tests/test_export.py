@@ -50,6 +50,8 @@ class ExportTests(unittest.TestCase):
         )
         self.assertIsNotNone(credentials)
         self.assertEqual(credentials.headers()["Media-User-Token"], "private")
+        self.assertNotIn("Bearer public", repr(credentials))
+        self.assertNotIn("private", repr(credentials))
         self.assertIsNone(credentials_from_headers({"Authorization": "Bearer public"}))
 
     def test_artist_credit_without_catalog_id_is_preserved(self):

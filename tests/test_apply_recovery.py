@@ -1,5 +1,4 @@
 import csv
-import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +7,7 @@ from unittest.mock import patch
 from music_transfer.errors import TransferError
 from music_transfer.models import Artist, ResourceRef, Snapshot, Track
 from music_transfer.pipeline.apply_recovery import apply_recovery
-from music_transfer.pipeline.importing import TransferJournal
+from music_transfer.pipeline.importing import TransferJournal, transfer_run_id
 from music_transfer.pipeline.pilot import SearchCache
 from music_transfer.providers.apple.web import AppleProbe, AppleWebCredentials
 
@@ -34,10 +33,7 @@ class ApplyRecoveryTests(unittest.TestCase):
         )
         self.snapshot_bytes = b"snapshot"
         self.credentials = AppleWebCredentials("Bearer example", "user example")
-        fingerprint = hashlib.sha256(self.credentials.media_user_token.encode()).hexdigest()[:12]
-        self.run_id = hashlib.sha256(
-            self.snapshot_bytes + b"kg" + fingerprint.encode()
-        ).hexdigest()[:12]
+        self.run_id = transfer_run_id(self.snapshot_bytes, "kg", self.credentials)
         self.recovery = self.root / f"recovery-candidates-{self.run_id}.csv"
         self.journal = TransferJournal(self.root / "transfer.sqlite", self.run_id)
         for source_id in ("1", "2", "3"):
@@ -88,7 +84,7 @@ class ApplyRecoveryTests(unittest.TestCase):
 
     def test_preview_then_import_deduplicates_and_resumes(self):
         with (
-            patch("music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg", True)),
+            patch("music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg")),
             patch(
                 "music_transfer.pipeline.apply_recovery.web.library_catalog_ids",
                 side_effect=[set(), set(), {"101"}, {"101"}],
@@ -144,7 +140,7 @@ class ApplyRecoveryTests(unittest.TestCase):
     def test_incomplete_recovery_report_is_rejected(self):
         self._write_recovery(("1",))
         with patch(
-            "music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg", True)
+            "music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg")
         ), self.assertRaisesRegex(TransferError, "неполон"):
             apply_recovery(
                 self.snapshot,
@@ -170,7 +166,7 @@ class ApplyRecoveryTests(unittest.TestCase):
                  "apple_id": "101", "catalog_query": "Artist Found"}
             )
         with (
-            patch("music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg", True)),
+            patch("music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg")),
             patch("music_transfer.pipeline.apply_recovery.web.library_catalog_ids", return_value=set()),
             patch("music_transfer.pipeline.apply_recovery.web.add_songs_to_library") as add,
         ):
@@ -211,7 +207,7 @@ class ApplyRecoveryTests(unittest.TestCase):
                     "catalog_query": "Artist Other" if source_id == "3" else "Artist Found",
                 })
         with (
-            patch("music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg", True)),
+            patch("music_transfer.pipeline.apply_recovery.web.probe", return_value=AppleProbe("kg")),
             patch("music_transfer.pipeline.apply_recovery.web.library_catalog_ids", return_value=set()),
             patch("music_transfer.pipeline.apply_recovery.web.add_songs_to_library") as add,
         ):

@@ -47,7 +47,7 @@ class RecoveryTests(unittest.TestCase):
                 "album": "Single", "duration_ms": 180_000,
             }
             with (
-                patch("music_transfer.pipeline.recovery.web.probe", return_value=AppleProbe("kg", True)),
+                patch("music_transfer.pipeline.recovery.web.probe", return_value=AppleProbe("kg")),
                 patch(
                     "music_transfer.pipeline.recovery.web.search_songs",
                     return_value=[song],
@@ -90,7 +90,7 @@ class RecoveryTests(unittest.TestCase):
                 "album": "Single", "duration_ms": 180_000,
             }
             with (
-                patch("music_transfer.pipeline.recovery.web.probe", return_value=AppleProbe("kg", True)),
+                patch("music_transfer.pipeline.recovery.web.probe", return_value=AppleProbe("kg")),
                 patch("music_transfer.pipeline.recovery.web.search_songs", return_value=[song]) as search,
                 patch("music_transfer.pipeline.recovery.web.add_songs_to_library") as add,
             ):

@@ -58,7 +58,7 @@ class PilotTests(unittest.TestCase):
             cache_path = Path(directory) / "cache.sqlite"
             with (
                 patch(
-                    "music_transfer.pipeline.pilot.web.probe", return_value=AppleProbe("kg", True)
+                    "music_transfer.pipeline.pilot.web.probe", return_value=AppleProbe("kg")
                 ),
                 patch(
                     "music_transfer.pipeline.pilot.itunes.search_songs", side_effect=itunes_result
