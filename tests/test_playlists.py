@@ -12,7 +12,11 @@ from music_transfer.models import Artist, Playlist, ResourceRef, Snapshot, Track
 from music_transfer.pipeline.export import save_snapshot
 from music_transfer.pipeline.matching import MatchPreferences
 from music_transfer.pipeline.pilot import SearchCache
-from music_transfer.pipeline.playlists import select_named_playlist, transfer_playlist
+from music_transfer.pipeline.playlists import (
+    format_playlist_summary,
+    select_named_playlist,
+    transfer_playlist,
+)
 from music_transfer.providers.apple import web
 
 
@@ -348,3 +352,80 @@ def test_cli_transfer_playlist_uses_settings_and_supports_no_thorough(tmp_path):
         assert kwargs["allow_alternates"] is False
         assert kwargs["deep_search"] is False
         assert kwargs["preferences"] == MatchPreferences(prefer_explicit=False, prefer_deluxe=True)
+
+
+def test_format_playlist_summary_counts_matches_versions_and_network():
+    report = {
+        "positions_sampled": 164,
+        "unique_tracks": 163,
+        "matched_positions": 152,
+        "skipped_positions": 12,
+        "statuses": {"found": 151, "unresolved": 10, "ambiguous": 2},
+        "cache_hits": 157,
+        "itunes_calls": 6,
+        "discovery_itunes_requests": 149,
+        "apple_search_calls": 7,
+        "decisions": [
+            {"status": "found", "selected": {"content_rating": "explicit", "album": "DAMN. (Deluxe)"}},
+            {"status": "found", "selected": {"content_rating": "clean", "album": "Standard"}},
+            {"status": "found", "selected": {"album": "Sains et saufs (Deluxe)"}},
+            {"status": "unresolved", "selected": None},
+        ],
+    }
+    summary = format_playlist_summary(report)
+    assert "Итог: найдено 152 из 164 позиций (93%), пропущено 12 (не найдено: 10, спорных: 2)." in summary
+    assert "Уникальных треков: 163 (из кэша: 157; новых запросов: iTunes — 155, Apple — 7)." in summary
+    assert "Версии среди найденных: Explicit [E] — 1, Clean — 1, Deluxe-альбомы — 2." in summary
+
+
+def test_cli_transfer_playlist_prints_summary_and_throttles_stage1_progress(tmp_path):
+    tracks = [track(str(i)) for i in range(1, 53)]
+    tracks.append(track("1"))
+    snap_path = tmp_path / "source.json"
+    save_snapshot(Snapshot(source="yandex", playlists=[playlist(tracks=tracks)]), snap_path)
+    report_path = tmp_path / "playlist-test.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "positions_sampled": 53,
+                "unique_tracks": 52,
+                "matched_positions": 50,
+                "skipped_positions": 3,
+                "statuses": {"found": 49, "unresolved": 2, "ambiguous": 1},
+                "cache_hits": 40,
+                "itunes_calls": 12,
+                "discovery_itunes_requests": 4,
+                "apple_search_calls": 1,
+                "decisions": [
+                    {
+                        "status": "found",
+                        "selected": {"content_rating": "explicit", "album": "Album (Deluxe)"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_transfer(_source, _playlist, _creds, _dir, _execute, stage1_cb, **_kwargs):
+        for i in range(1, 53):
+            stage1_cb(i, 52)
+        return report_path, None
+
+    runner = CliRunner()
+    fake_settings = Settings(data_dir=tmp_path, apple_profile_dir=tmp_path / "profile")
+    with (
+        patch("music_transfer.cli.Settings.load", return_value=fake_settings),
+        patch("music_transfer.cli.load_credentials", return_value=web.AppleWebCredentials("t", "t")),
+        patch("music_transfer.cli.transfer_playlist", side_effect=fake_transfer),
+    ):
+        result = runner.invoke(
+            app, ["transfer-playlist", "--name", "В дорогу", "--snapshot", str(snap_path)]
+        )
+    assert result.exit_code == 0
+    assert "Плейлист «В дорогу»: 53 позиций (уникальных треков: 52)." in result.output
+    assert "Этап 1/3 · Базовый поиск в iTunes: 50/52 треков" in result.output
+    assert "Этап 1/3 · Базовый поиск в iTunes: 52/52 треков" in result.output
+    assert "Этап 1/3 · Базовый поиск в iTunes: 1/52 треков" not in result.output
+    assert "Итог: найдено 50 из 53 позиций (94%)" in result.output
+    assert "Explicit [E] — 1, Clean — 0, Deluxe-альбомы — 1." in result.output

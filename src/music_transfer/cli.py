@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -18,8 +19,13 @@ from music_transfer.pipeline.pilot import (
     save_report,
     save_report_markdown,
     select_playlist,
+    unique_tracks,
 )
-from music_transfer.pipeline.playlists import select_named_playlist, transfer_playlist
+from music_transfer.pipeline.playlists import (
+    format_playlist_summary,
+    select_named_playlist,
+    transfer_playlist,
+)
 from music_transfer.pipeline.recovery import run_recovery
 from music_transfer.pipeline.review import build_review
 from music_transfer.pipeline.sample import QUOTAS, select_sample
@@ -181,6 +187,10 @@ def _match_preferences(
     )
 
 
+def _should_report(completed: int, total: int, step: int = 50) -> bool:
+    return completed == total or (step > 0 and completed % step == 0)
+
+
 @app.command("transfer-playlist")
 def transfer_playlist_cmd(
     name: Annotated[str | None, typer.Option(help="Полное название без учёта регистра.")] = None,
@@ -247,28 +257,57 @@ def transfer_playlist_cmd(
             else False
         )
         preferences = _match_preferences(settings, prefer_explicit, prefer_deluxe)
-        typer.echo(f"Плейлист «{playlist.name}»: {len(playlist.tracks)} позиций.")
+        unique_count = len(unique_tracks(playlist, len(playlist.tracks)))
+        stages = 3 if (use_thorough and use_deep) else 2 if use_thorough else 1
+        typer.echo(
+            f"Плейлист «{playlist.name}»: {len(playlist.tracks)} позиций "
+            f"(уникальных треков: {unique_count})."
+        )
+
+        def on_stage1(completed: int, total: int) -> None:
+            if _should_report(completed, total, 50):
+                typer.echo(
+                    f"Этап 1/{stages} · Базовый поиск в iTunes: {completed}/{total} треков"
+                )
+
+        def on_discovery(completed: int, total: int, requests: int) -> None:
+            if _should_report(completed, total, 50):
+                typer.echo(
+                    f"Этап 2/{stages} · Расширенный поиск для ненайденных: "
+                    f"{completed}/{total} треков (новых запросов iTunes: {requests})"
+                )
+
+        def on_verification(completed: int, total: int, available: int) -> None:
+            if _should_report(completed, total, 1500):
+                typer.echo(
+                    f"Этап 2/{stages} · Проверка кандидатов в каталоге Apple: "
+                    f"{completed}/{total} ID (доступно в регионе: {available})"
+                )
+
+        def on_deep(completed: int, total: int, requests: int) -> None:
+            if _should_report(completed, total, 50):
+                typer.echo(
+                    f"Этап 3/{stages} · Прямой поиск в Apple Music для оставшихся: "
+                    f"{completed}/{total} треков (новых запросов: {requests})"
+                )
+
         output, apple_id = transfer_playlist(
             source,
             playlist,
             credentials,
             settings.data_dir,
             execute,
-            lambda completed, total: typer.echo(f"Поиск совпадений: {completed}/{total}"),
+            on_stage1,
             thorough=use_thorough,
             allow_alternates=use_alternates,
             deep_search=use_deep,
             preferences=preferences,
-            discovery_progress=lambda completed, total, requests: typer.echo(
-                f"Расширенный поиск: {completed}/{total}; новых запросов iTunes: {requests}"
-            ),
-            verification_progress=lambda completed, total, available: typer.echo(
-                f"Проверка каталога: {completed}/{total}; доступны {available}"
-            ),
-            deep_progress=lambda completed, total, requests: typer.echo(
-                f"Глубокий поиск Apple: {completed}/{total}; новых запросов: {requests}"
-            ),
+            discovery_progress=on_discovery,
+            verification_progress=on_verification,
+            deep_progress=on_deep,
         )
+        if output.exists():
+            typer.echo(format_playlist_summary(json.loads(output.read_text(encoding="utf-8"))))
         typer.echo(f"Отчёт о совпадениях и пропусках: {output.resolve()}")
         typer.echo(f"Для просмотра: {output.with_suffix('.md').resolve()}")
         if apple_id:
@@ -441,29 +480,44 @@ def transfer_songs(
         typer.echo(f"Перенос любимых песен: {len(source.liked_tracks)} в снимке.")
 
         if thorough:
+            def on_songs_discovery(completed: int, total: int, requests: int) -> None:
+                if _should_report(completed, total, 50):
+                    typer.echo(
+                        f"Расширенный поиск для ненайденных: {completed}/{total} треков "
+                        f"(новых запросов iTunes: {requests})"
+                    )
+
+            def on_songs_verification(completed: int, total: int, available: int) -> None:
+                if _should_report(completed, total, 1500):
+                    typer.echo(
+                        f"Проверка кандидатов в каталоге Apple: {completed}/{total} ID "
+                        f"(доступно в регионе: {available})"
+                    )
+
+            def on_songs_deep(completed: int, total: int, requests: int) -> None:
+                if _should_report(completed, total, 50):
+                    typer.echo(
+                        f"Прямой поиск в Apple Music для оставшихся: {completed}/{total} треков "
+                        f"(новых запросов: {requests})"
+                    )
+
             output, checklist, counts = run_thorough_transfer(
                 source,
                 snapshot_bytes,
                 credentials,
                 data_dir,
-                lambda completed, total, requests: typer.echo(
-                    f"Расширенный поиск: {completed}/{total}; новых запросов iTunes: {requests}"
-                ),
+                on_songs_discovery,
                 lambda completed, total, counts: typer.echo(
                     f"Первый проход: {completed}/{total}; подтверждено {counts['added']}; "
                     f"спорных/без совпадения {counts['ambiguous'] + counts['unresolved']}"
                 ),
                 lambda completed, total: typer.echo(
-                    f"Первичный поиск: {completed}/{total}"
+                    f"Базовый поиск в iTunes: {completed}/{total} треков"
                 ),
-                lambda completed, total, available: typer.echo(
-                    f"Проверка каталога: {completed}/{total}; доступны {available}"
-                ),
+                on_songs_verification,
                 allow_alternates=allow_alternates,
                 deep_search=deep_search,
-                deep_progress=lambda completed, total, requests: typer.echo(
-                    f"Глубокий поиск Apple: {completed}/{total}; новых запросов: {requests}"
-                ),
+                deep_progress=on_songs_deep,
                 preferences=preferences,
             )
             typer.echo(

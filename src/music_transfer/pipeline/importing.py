@@ -223,7 +223,7 @@ def run_transfer(
                         continue
                     cache.put(storefront, term, candidates)
                 candidates_by_track[source_id] = candidates
-                if search_progress and (start + index) % 10 == 0:
+                if search_progress and ((start + index) % 50 == 0 or start + index == len(selected)):
                     search_progress(start + index, len(selected))
 
             missing_ids = []

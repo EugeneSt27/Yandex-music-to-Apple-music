@@ -84,7 +84,7 @@ def search_remaining(
                     )
                 counts["requests"] += 1
             counts["tracks"] += 1
-            if progress and (index % 10 == 0 or index == len(tracks)):
+            if progress and (index % 50 == 0 or index == len(tracks)):
                 progress(index, len(tracks), counts["requests"])
         return counts
     finally:

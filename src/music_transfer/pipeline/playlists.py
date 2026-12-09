@@ -20,6 +20,7 @@ from music_transfer.pipeline.matching import (
     MatchPreferences,
     decide,
     decide_alternative,
+    is_deluxe_album,
 )
 from music_transfer.pipeline.pilot import (
     SearchCache,
@@ -33,6 +34,64 @@ from music_transfer.pipeline.pilot import (
 from music_transfer.pipeline.recovery import catalog_term
 from music_transfer.pipeline.thorough import discover_and_verify_tracks
 from music_transfer.providers.apple import web
+
+
+def format_playlist_summary(report: dict[str, object]) -> str:
+    """Format a concise console summary of playlist matching and edition stats."""
+    positions = int(report.get("positions_sampled", 0))
+    unique = int(report.get("unique_tracks", 0))
+    matched = int(report.get("matched_positions", 0))
+    skipped = int(report.get("skipped_positions", max(0, positions - matched)))
+    percent = round(matched * 100 / positions) if positions else 0
+
+    statuses = report.get("statuses") or {}
+    if not isinstance(statuses, dict):
+        statuses = {}
+    unresolved = int(statuses.get("unresolved", 0)) + int(statuses.get("not_found", 0))
+    ambiguous = int(statuses.get("ambiguous", 0))
+
+    explicit = 0
+    clean = 0
+    deluxe = 0
+    decisions = report.get("decisions") or []
+    if isinstance(decisions, list):
+        for item in decisions:
+            if not isinstance(item, dict) or item.get("status") != "found":
+                continue
+            selected = item.get("selected")
+            if not isinstance(selected, dict):
+                continue
+            rating = str(selected.get("content_rating") or "").casefold()
+            if rating == "explicit":
+                explicit += 1
+            elif rating == "clean":
+                clean += 1
+            album = selected.get("album")
+            if isinstance(album, str) and is_deluxe_album(album):
+                deluxe += 1
+
+    cache_hits = int(report.get("cache_hits", 0))
+    itunes_total = int(report.get("itunes_calls", 0)) + int(
+        report.get("discovery_itunes_requests", 0)
+    )
+    apple_search = int(report.get("apple_search_calls", 0))
+
+    return "\n".join(
+        [
+            (
+                f"Итог: найдено {matched} из {positions} позиций ({percent}%), "
+                f"пропущено {skipped} (не найдено: {unresolved}, спорных: {ambiguous})."
+            ),
+            (
+                f"Уникальных треков: {unique} (из кэша: {cache_hits}; "
+                f"новых запросов: iTunes — {itunes_total}, Apple — {apple_search})."
+            ),
+            (
+                f"Версии среди найденных: Explicit [E] — {explicit}, "
+                f"Clean — {clean}, Deluxe-альбомы — {deluxe}."
+            ),
+        ]
+    )
 
 
 def select_named_playlist(

@@ -89,7 +89,7 @@ def discover_and_verify_tracks(
                     if prior is not None:
                         all_ids.update(str(item["id"]) for item in json.loads(prior[0]))
                 counts["tracks_searched"] += 1
-                if progress and (index % 10 == 0 or index == len(tracks)):
+                if progress and (index % 50 == 0 or index == len(tracks)):
                     progress(index, len(tracks), counts["itunes_requests"])
 
         pending = [
