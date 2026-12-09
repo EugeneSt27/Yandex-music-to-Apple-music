@@ -127,7 +127,7 @@ def export_yandex(output: Path | None = None) -> None:
 
 @app.command()
 def auth_apple() -> None:
-    """Войти в Apple Music через отдельное локальное окно Chrome."""
+    """Войти в Apple Music через отдельное локальное окно Chrome или Chromium."""
     try:
         asyncio.run(authenticate(Settings().apple_profile_dir))
         typer.echo("Apple web-сессия сохранена в системном хранилище.")
@@ -582,7 +582,7 @@ def retry_missing(
         source = load_snapshot(snapshot)
         credentials = load_credentials()
         if not credentials:
-            raise TransferError("Сначала выполните auth-apple в интерактивном PowerShell.")
+            raise TransferError("Сначала выполните auth-apple.")
         prefix = "ambiguous-candidates" if only_ambiguous else "recovery-candidates"
         output = data_dir / f"{prefix}-{missed.stem.removeprefix('not-added-')}.csv"
 
@@ -647,7 +647,7 @@ def apply_recovery_matches(
         source = load_snapshot(snapshot)
         credentials = load_credentials()
         if not credentials:
-            raise TransferError("Сначала выполните auth-apple в интерактивном PowerShell.")
+            raise TransferError("Сначала выполните auth-apple.")
 
         def progress(completed, total, counts) -> None:
             typer.echo(
@@ -703,7 +703,7 @@ def apply_manual_review_cmd(
     try:
         credentials = load_credentials()
         if not credentials:
-            raise TransferError("Сначала выполните auth-apple в интерактивном PowerShell.")
+            raise TransferError("Сначала выполните auth-apple.")
         counts, verification_error = apply_manual_review(
             load_snapshot(snapshot), snapshot.read_bytes(), checklist, credentials,
             Settings().data_dir, execute=execute,

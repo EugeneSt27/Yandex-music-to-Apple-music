@@ -78,8 +78,28 @@ def load_credentials() -> AppleWebCredentials | None:
         raise TransferError("Сохранённая Apple web-сессия повреждена; выполните auth-apple.") from None
 
 
+async def _launch_browser_context(playwright: Any, profile_dir: Path) -> Any:
+    """Launch Chrome, or fall back to Playwright's Chromium if Chrome is absent."""
+    from playwright.async_api import Error as PlaywrightError
+
+    try:
+        return await playwright.chromium.launch_persistent_context(
+            str(profile_dir), channel="chrome", headless=False
+        )
+    except PlaywrightError:
+        try:
+            return await playwright.chromium.launch_persistent_context(
+                str(profile_dir), headless=False
+            )
+        except PlaywrightError:
+            raise TransferError(
+                "Не удалось открыть Google Chrome или Chromium от Playwright для Apple Music. "
+                "Установите Google Chrome или выполните установку браузера Playwright."
+            ) from None
+
+
 async def authenticate(profile_dir: Path) -> None:
-    """Open a dedicated Chrome profile and save a captured web API session."""
+    """Open a dedicated browser profile and save a captured web API session."""
     try:
         from playwright.async_api import Error as PlaywrightError
         from playwright.async_api import async_playwright
@@ -89,14 +109,7 @@ async def authenticate(profile_dir: Path) -> None:
     captured: AppleWebCredentials | None = None
     profile_dir.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as playwright:
-        try:
-            context = await playwright.chromium.launch_persistent_context(
-                str(profile_dir), channel="chrome", headless=False
-            )
-        except PlaywrightError:
-            raise TransferError(
-                "Не удалось открыть Google Chrome для Apple Music. Проверьте установку Chrome."
-            ) from None
+        context = await _launch_browser_context(playwright, profile_dir)
         try:
             page = context.pages[0] if context.pages else await context.new_page()
 

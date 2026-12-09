@@ -1,12 +1,17 @@
+import asyncio
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import httpx
+from playwright.async_api import Error as PlaywrightError
 
 from music_transfer.errors import TransferError
 from music_transfer.providers.apple import itunes
 from music_transfer.providers.apple.web import (
     AppleWebCredentials,
+    _launch_browser_context,
     add_songs_to_library,
     library_catalog_ids,
     lookup_songs,
@@ -126,6 +131,50 @@ class AppleWriteTests(unittest.TestCase):
         with itunes_client:
             items = itunes.search_songs(itunes_client, "KG", "X")
         self.assertEqual([item["content_rating"] for item in items], ["explicit", "clean", None])
+
+    def test_launch_browser_context_prefers_chrome_without_fallback(self):
+        chrome_context = object()
+        launch = AsyncMock(return_value=chrome_context)
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        profile_dir = Path("data/apple-browser-profile")
+
+        result = asyncio.run(_launch_browser_context(playwright, profile_dir))
+
+        self.assertIs(result, chrome_context)
+        launch.assert_awaited_once_with(str(profile_dir), channel="chrome", headless=False)
+
+    def test_launch_browser_context_falls_back_to_chromium(self):
+        chromium_context = object()
+        launch = AsyncMock(side_effect=[PlaywrightError("no chrome"), chromium_context])
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        profile_dir = Path("data/apple-browser-profile")
+
+        result = asyncio.run(_launch_browser_context(playwright, profile_dir))
+
+        self.assertIs(result, chromium_context)
+        self.assertEqual(launch.await_count, 2)
+        self.assertEqual(
+            launch.await_args_list[0].kwargs, {"channel": "chrome", "headless": False}
+        )
+        self.assertEqual(launch.await_args_list[1].kwargs, {"headless": False})
+
+    def test_launch_browser_context_raises_when_both_fail(self):
+        launch = AsyncMock(
+            side_effect=[PlaywrightError("no chrome"), PlaywrightError("no chromium")]
+        )
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        profile_dir = Path("data/apple-browser-profile")
+
+        with self.assertRaisesRegex(TransferError, "Google Chrome или Chromium"):
+            asyncio.run(_launch_browser_context(playwright, profile_dir))
+        self.assertEqual(launch.await_count, 2)
+
+    def test_macos_start_script_uses_lf_line_endings(self):
+        script_path = Path(__file__).resolve().parent.parent / "start-transfer.sh"
+        self.assertTrue(script_path.is_file())
+        raw = script_path.read_bytes()
+        self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"))
+        self.assertNotIn(b"\r", raw)
 
 
 if __name__ == "__main__":
