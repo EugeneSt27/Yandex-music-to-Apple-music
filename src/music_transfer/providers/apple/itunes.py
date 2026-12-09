@@ -7,6 +7,15 @@ from music_transfer.errors import TransferError
 ITUNES_SEARCH = "https://itunes.apple.com/search"
 
 
+def _content_rating(value: dict[str, object]) -> str | None:
+    explicitness = value.get("trackExplicitness")
+    if explicitness == "explicit":
+        return "explicit"
+    if explicitness == "cleaned":
+        return "clean"
+    return None
+
+
 def search_songs(
     client: httpx.Client, country: str, term: str, limit: int = 10
 ) -> list[dict[str, object]]:
@@ -33,6 +42,7 @@ def search_songs(
                 "artist": value["artistName"],
                 "album": value.get("collectionName"),
                 "duration_ms": value.get("trackTimeMillis"),
+                "content_rating": _content_rating(value),
                 "url": value.get("trackViewUrl"),
             }
             for value in values

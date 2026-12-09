@@ -12,12 +12,13 @@ from pathlib import Path
 import httpx
 
 from music_transfer.errors import TransferError
-from music_transfer.models import Snapshot
+from music_transfer.models import Snapshot, Track
 from music_transfer.pipeline.apply_recovery import apply_recovery
 from music_transfer.pipeline.deep_search import search_remaining
 from music_transfer.pipeline.discovery import queries
 from music_transfer.pipeline.importing import _retry_read, run_transfer
 from music_transfer.pipeline.manual_checklist import build_manual_checklist
+from music_transfer.pipeline.matching import MatchPreferences
 from music_transfer.pipeline.pilot import (
     APPLE_LOOKUP_INTERVAL_SECONDS,
     ITUNES_INTERVAL_SECONDS,
@@ -32,25 +33,15 @@ def _missed_rows(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(stream))
 
 
-def discover_and_verify(
-    snapshot: Snapshot,
-    missed_path: Path,
+def discover_and_verify_tracks(
+    tracks: list[Track],
+    storefront: str,
     cache_path: Path,
     credentials: web.AppleWebCredentials,
     progress: Callable[[int, int, int], None] | None = None,
     verification_progress: Callable[[int, int, int], None] | None = None,
-) -> tuple[str, Counter[str]]:
-    """Search two ways and confirm public IDs in this account's storefront."""
-    storefront = _retry_read(lambda: web.probe(credentials)).storefront
-    tracks = {track.ref.id: track for track in snapshot.liked_tracks}
-    selected = [
-        row for row in _missed_rows(missed_path)
-        if row["status"] in {"ambiguous", "unresolved"}
-    ]
-    if len({row["yandex_id"] for row in selected}) != len(selected):
-        raise TransferError("CSV пропусков содержит повторные ID Яндекса.")
-    if any(row["yandex_id"] not in tracks for row in selected):
-        raise TransferError("CSV пропусков не соответствует снимку Яндекса.")
+) -> Counter[str]:
+    """Search iTunes with broad queries and confirm public IDs in this storefront."""
     cache = SearchCache(cache_path)
     cache.connection.execute(
         "CREATE TABLE IF NOT EXISTS itunes_discovery ("
@@ -62,8 +53,7 @@ def discover_and_verify(
     last_search: float | None = None
     try:
         with httpx.Client(timeout=25.0) as client:
-            for index, row in enumerate(selected, start=1):
-                track = tracks[row["yandex_id"]]
+            for index, track in enumerate(tracks, start=1):
                 for term in queries(track):
                     cached = cache.connection.execute(
                         "SELECT result_json FROM itunes_discovery WHERE country = ? AND term = ?",
@@ -71,7 +61,9 @@ def discover_and_verify(
                     ).fetchone()
                     if cached is None:
                         if last_search is not None:
-                            time.sleep(max(0, ITUNES_INTERVAL_SECONDS - (time.monotonic() - last_search)))
+                            time.sleep(
+                                max(0, ITUNES_INTERVAL_SECONDS - (time.monotonic() - last_search))
+                            )
                         last_search = time.monotonic()
                         found = _retry_read(
                             lambda term=term: itunes.search_songs(client, storefront, term, limit=50)
@@ -97,11 +89,13 @@ def discover_and_verify(
                     if prior is not None:
                         all_ids.update(str(item["id"]) for item in json.loads(prior[0]))
                 counts["tracks_searched"] += 1
-                if progress and (index % 10 == 0 or index == len(selected)):
-                    progress(index, len(selected), counts["itunes_requests"])
+                if progress and (index % 10 == 0 or index == len(tracks)):
+                    progress(index, len(tracks), counts["itunes_requests"])
 
-        pending = [song_id for song_id in sorted(all_ids)
-                   if not cache.get_apple_lookup(storefront, song_id)[0]]
+        pending = [
+            song_id for song_id in sorted(all_ids)
+            if not cache.get_apple_lookup(storefront, song_id)[0]
+        ]
         counts["catalog_ids_to_check"] = len(pending)
         for start in range(0, len(pending), 300):
             if start:
@@ -114,9 +108,35 @@ def discover_and_verify(
                 verification_progress(
                     start + len(batch), len(pending), counts["catalog_ids_available"]
                 )
-        return storefront, counts
+        return counts
     finally:
         cache.close()
+
+
+def discover_and_verify(
+    snapshot: Snapshot,
+    missed_path: Path,
+    cache_path: Path,
+    credentials: web.AppleWebCredentials,
+    progress: Callable[[int, int, int], None] | None = None,
+    verification_progress: Callable[[int, int, int], None] | None = None,
+) -> tuple[str, Counter[str]]:
+    """Search two ways and confirm public IDs in this account's storefront."""
+    storefront = _retry_read(lambda: web.probe(credentials)).storefront
+    tracks = {track.ref.id: track for track in snapshot.liked_tracks}
+    selected = [
+        row for row in _missed_rows(missed_path)
+        if row["status"] in {"ambiguous", "unresolved"}
+    ]
+    if len({row["yandex_id"] for row in selected}) != len(selected):
+        raise TransferError("CSV пропусков содержит повторные ID Яндекса.")
+    if any(row["yandex_id"] not in tracks for row in selected):
+        raise TransferError("CSV пропусков не соответствует снимку Яндекса.")
+    selected_tracks = [tracks[row["yandex_id"]] for row in selected]
+    counts = discover_and_verify_tracks(
+        selected_tracks, storefront, cache_path, credentials, progress, verification_progress
+    )
+    return storefront, counts
 
 
 def prepare_reports(
@@ -166,11 +186,13 @@ def run_thorough_transfer(
     allow_alternates: bool = False,
     deep_search: bool = False,
     deep_progress: Callable[[int, int, int], None] | None = None,
+    preferences: MatchPreferences | None = None,
 ) -> tuple[Path, Path, Counter[str]]:
     """Run initial import, broad search, safe import, and a manual checklist."""
     missed_path, _, verification_error = run_transfer(
         snapshot, snapshot_bytes, credentials, data_dir,
         progress=initial_progress, search_progress=initial_search_progress,
+        preferences=preferences,
     )
     if verification_error:
         raise TransferError(f"Не удалось подтвердить записи Apple: {verification_error}")
@@ -197,6 +219,7 @@ def run_thorough_transfer(
         applied, verification_error = apply_recovery(
             snapshot, snapshot_bytes, report, credentials, data_dir,
             execute=True, recheck_all=True, allow_alternates=allow_alternates,
+            preferences=preferences,
         )
         counts["safe_matches_submitted"] += applied["actually_submitted_ids"]
         if verification_error:

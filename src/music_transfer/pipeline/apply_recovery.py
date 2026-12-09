@@ -21,7 +21,12 @@ from music_transfer.pipeline.importing import (
     transfer_run_id,
     write_not_added,
 )
-from music_transfer.pipeline.matching import decide, decide_alternative, normalized
+from music_transfer.pipeline.matching import (
+    MatchPreferences,
+    decide,
+    decide_alternative,
+    normalized,
+)
 from music_transfer.pipeline.pilot import SearchCache, search_term
 from music_transfer.pipeline.recovery import catalog_term
 from music_transfer.providers.apple import web
@@ -65,6 +70,20 @@ def _safe_match(track: Track, candidate) -> bool:
     return not candidate_words - source_words
 
 
+def _merge_song(
+    by_id: dict[str, dict[str, object]], song: dict[str, object]
+) -> None:
+    song_id = str(song["id"])
+    existing = by_id.get(song_id)
+    if existing is None:
+        by_id[song_id] = song
+        return
+    if "content_rating" not in song and "content_rating" in existing:
+        by_id[song_id] = {**song, "content_rating": existing["content_rating"]}
+        return
+    by_id[song_id] = song
+
+
 def _validated_candidates(track: Track, cache: SearchCache, storefront: str):
     direct = cache.get_apple_search(storefront, catalog_term(track))
     if direct is None and not has_discovery_search(cache.connection, track, storefront):
@@ -73,14 +92,13 @@ def _validated_candidates(track: Track, cache: SearchCache, storefront: str):
     for item in cache.get(storefront, search_term(track)) or []:
         cached, song = cache.get_apple_lookup(storefront, str(item["id"]))
         if cached and song is not None:
-            by_id[str(song["id"])] = song
-    by_id.update({str(song["id"]): song for song in direct or []})
-    by_id.update({str(song["id"]): song for song in verified_candidates(
-        cache.connection, track, storefront
-    )})
-    by_id.update({str(song["id"]): song for song in deep_candidates(
-        cache.connection, track, storefront
-    )})
+            _merge_song(by_id, song)
+    for song in direct or []:
+        _merge_song(by_id, song)
+    for song in verified_candidates(cache.connection, track, storefront):
+        _merge_song(by_id, song)
+    for song in deep_candidates(cache.connection, track, storefront):
+        _merge_song(by_id, song)
     return list(by_id.values())
 
 
@@ -95,6 +113,7 @@ def apply_recovery(
     limit: int | None = None,
     recheck_all: bool = False,
     allow_alternates: bool = False,
+    preferences: MatchPreferences | None = None,
     progress: Callable[[int, int, Counter[str]], None] | None = None,
 ) -> tuple[Counter[str], str | None]:
     """Preview or add safe matches from a complete recovery report.
@@ -177,8 +196,11 @@ def apply_recovery(
                 raise TransferError("Поисковый запрос в отчёте не соответствует снимку Яндекса.")
             candidates = _validated_candidates(track, cache, storefront)
             decision = (
-                decide_alternative(track, candidates, preferred_ids.get(source_id))
-                if allow_alternates else decide(track, candidates)
+                decide_alternative(
+                    track, candidates, preferred_ids.get(source_id), preferences=preferences
+                )
+                if allow_alternates
+                else decide(track, candidates, preferences=preferences)
             )
             if decision.status != "found" or decision.selected is None:
                 counts["not_found_or_ambiguous"] += 1

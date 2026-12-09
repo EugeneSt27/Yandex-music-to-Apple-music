@@ -13,14 +13,46 @@ def normalized(value: str | None) -> str:
     return re.sub(r"[^\w]+", " ", value).strip()
 
 
+TITLE_SUFFIX_RE = re.compile(
+    r"\s*[([]\s*(?:"
+    r"ost\b|из серии\b|из фильма\b|music from\b|from the\b|"
+    r"explicit(?:\s+version)?|clean(?:\s+(?:version|edit))?"
+    r")[^)\]]*[)\]]$",
+    re.IGNORECASE,
+)
+CLEAN_MARKER = re.compile(
+    r"[([]\s*(?:clean(?:\s+(?:version|edit))?|edited|censored)\s*[)\]]|\bclean\s+(?:version|edit)\b",
+    re.IGNORECASE,
+)
+EXPLICIT_MARKER = re.compile(
+    r"[([]\s*explicit(?:\s+version)?\s*[)\]]|\bexplicit\s+version\b",
+    re.IGNORECASE,
+)
+ALBUM_EDITION_SUFFIX_RE = re.compile(
+    r"\s*[([]\s*(?:"
+    r"(?:super\s+)?deluxe(?:\s+(?:edition|version))?|"
+    r"делюкс(?:\s+версия)?|"
+    r"expanded(?:\s+(?:edition|version))?|"
+    r"complete(?:\s+(?:edition|version))?|"
+    r"special(?:\s+(?:edition|version))?|"
+    r"anniversary(?:\s+(?:edition|version))?|"
+    r"bonus\s+tracks?(?:\s+(?:edition|version))?|"
+    r"explicit(?:\s+(?:edition|version))?|"
+    r"clean(?:\s+(?:edition|version|edit))?|"
+    r"standard(?:\s+(?:edition|version))?|"
+    r"remaster(?:ed)?(?:\s+\d{4})?"
+    r")\s*[)\]]$",
+    re.IGNORECASE,
+)
+
+
 def title_key(value: str | None) -> str:
-    title = re.sub(
-        r"\s*[([]\s*(?:ost\b|из серии\b|из фильма\b|music from\b|from the\b)"
-        r"[^)\]]*[)\]]$",
-        "",
-        value or "",
-        flags=re.IGNORECASE,
-    )
+    title = value or ""
+    while True:
+        updated = TITLE_SUFFIX_RE.sub("", title)
+        if updated == title:
+            break
+        title = updated
     return normalized(title).replace("ё", "е")
 
 
@@ -161,6 +193,15 @@ def artist_score(source: str, destination: str) -> tuple[int, str] | None:
 
 
 @dataclass(frozen=True)
+class MatchPreferences:
+    prefer_explicit: bool = True
+    prefer_deluxe: bool = True
+
+
+DEFAULT_PREFERENCES = MatchPreferences()
+
+
+@dataclass(frozen=True)
 class MatchCandidate:
     id: str
     title: str
@@ -171,6 +212,7 @@ class MatchCandidate:
     url: str | None
     score: int
     reasons: list[str]
+    content_rating: str | None = None
 
 
 @dataclass(frozen=True)
@@ -198,7 +240,82 @@ def same_recording(left: MatchCandidate, right: MatchCandidate) -> bool:
     )
 
 
-def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecision:
+def explicitness_rank(candidate: MatchCandidate) -> int:
+    rating = (candidate.content_rating or "").casefold()
+    if rating == "explicit":
+        return 2
+    if rating == "clean":
+        return 0
+    context = f"{candidate.title} {candidate.album or ''}"
+    if CLEAN_MARKER.search(context):
+        return 0
+    if EXPLICIT_MARKER.search(context):
+        return 2
+    return 1
+
+
+def is_deluxe_album(album: str | None) -> bool:
+    return bool(album and re.search(r"\b(?:deluxe|делюкс)\b", normalized(album)))
+
+
+def base_album_key(album: str | None) -> str:
+    text = album or ""
+    while True:
+        updated = ALBUM_EDITION_SUFFIX_RE.sub("", text)
+        if updated == text:
+            break
+        text = updated
+    return normalized(text)
+
+
+def _base_album_matches(track: Track, candidate: MatchCandidate) -> bool:
+    return bool(
+        track.album_title
+        and candidate.album
+        and base_album_key(track.album_title) == base_album_key(candidate.album)
+    )
+
+
+def _duration_delta(track: Track, candidate: MatchCandidate) -> int:
+    if track.duration_ms is not None and candidate.duration_ms is not None:
+        return abs(track.duration_ms - candidate.duration_ms)
+    return 1_000_000
+
+
+def _preference_key(
+    track: Track, candidate: MatchCandidate, preferences: MatchPreferences
+) -> tuple[int, int, int, int, int]:
+    return (
+        explicitness_rank(candidate) if preferences.prefer_explicit else 0,
+        int(is_deluxe_album(candidate.album)) if preferences.prefer_deluxe else 0,
+        int(_base_album_matches(track, candidate)),
+        candidate.score,
+        -_duration_delta(track, candidate),
+    )
+
+
+def _candidate_mismatches(track: Track, candidate: MatchCandidate) -> tuple[bool, bool]:
+    duration_mismatch = bool(
+        track.duration_ms is not None
+        and candidate.duration_ms is not None
+        and abs(track.duration_ms - candidate.duration_ms) > 15_000
+        and not (
+            track.isrc and candidate.isrc and track.isrc.casefold() == candidate.isrc.casefold()
+        )
+    )
+    version_mismatch = bool(
+        version_requires_confirmation(track.version)
+        and not version_confirmed(track.version, candidate.title, candidate.artist)
+    )
+    return duration_mismatch, version_mismatch
+
+
+def decide(
+    track: Track,
+    raw_candidates: list[dict[str, object]],
+    preferences: MatchPreferences | None = None,
+) -> MatchDecision:
+    prefs = preferences or DEFAULT_PREFERENCES
     candidates = sorted(
         (_score(track, value) for value in raw_candidates),
         key=lambda item: (
@@ -255,18 +372,22 @@ def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecisi
         return MatchDecision(
             source, "ambiguous", "No unique high-confidence candidate", None, candidates
         )
-    duration_mismatch = (
-        track.duration_ms is not None
-        and best.duration_ms is not None
-        and abs(track.duration_ms - best.duration_ms) > 15_000
-        and not (track.isrc and best.isrc and track.isrc.casefold() == best.isrc.casefold())
-    )
-    version_mismatch = bool(
-        version_requires_confirmation(track.version)
-        and not version_confirmed(track.version, best.title, best.artist)
-    )
+    duration_mismatch, version_mismatch = _candidate_mismatches(track, best)
     if not duration_mismatch and not version_mismatch:
-        return MatchDecision(source, "found", "High-confidence metadata match", best, candidates)
+        equivalents = [
+            candidate
+            for candidate in candidates
+            if candidate is best
+            or (
+                same_recording(best, candidate)
+                and candidate.score >= 85
+                and TITLE_REASONS.intersection(candidate.reasons)
+                and ARTIST_REASONS.intersection(candidate.reasons)
+                and not any(_candidate_mismatches(track, candidate))
+            )
+        ]
+        selected = max(equivalents, key=lambda item: _preference_key(track, item, prefs))
+        return MatchDecision(source, "found", "High-confidence metadata match", selected, candidates)
     reason = (
         "Duration differs by over 15 seconds"
         if duration_mismatch
@@ -278,7 +399,10 @@ def decide(track: Track, raw_candidates: list[dict[str, object]]) -> MatchDecisi
 
 
 def decide_alternative(
-    track: Track, raw_candidates: list[dict[str, object]], preferred_id: str | None = None
+    track: Track,
+    raw_candidates: list[dict[str, object]],
+    preferred_id: str | None = None,
+    preferences: MatchPreferences | None = None,
 ) -> MatchDecision:
     """Choose the same song and performer when a different edition is acceptable.
 
@@ -286,7 +410,8 @@ def decide_alternative(
     differ substantially. A conflicting remix or an unspecified guest choice
     remains for review.
     """
-    original = decide(track, raw_candidates)
+    prefs = preferences or DEFAULT_PREFERENCES
+    original = decide(track, raw_candidates, preferences=prefs)
     title_reasons = {"title matches", "title and featured artist match",
                      "title and source version match", "ISRC matches"}
     source_context = normalized(f"{track.title} {track.version or ''}")
@@ -340,18 +465,26 @@ def decide_alternative(
                                  "Multiple guest versions need a choice", None,
                                  original.candidates)
 
-    def rank(candidate: MatchCandidate) -> tuple[int, int, int, int]:
+    def rank(candidate: MatchCandidate) -> tuple[int, int, int, int, int, int, int]:
         reasons = set(candidate.reasons)
         guest_evidence = int(bool(reasons.intersection({
             "featured artists match", "source featured artist matches",
             "credited artists match",
         })))
-        album_evidence = int("album matches" in reasons)
-        delta = (abs(track.duration_ms - candidate.duration_ms)
-                 if track.duration_ms is not None and candidate.duration_ms is not None
-                 else 1_000_000)
-        return (guest_evidence, album_evidence,
-                int("title matches" in reasons), -delta)
+        explicit_rank = explicitness_rank(candidate) if prefs.prefer_explicit else 0
+        deluxe_rank = int(is_deluxe_album(candidate.album)) if prefs.prefer_deluxe else 0
+        exact_album = int("album matches" in reasons)
+        album_evidence = int(bool(exact_album or _base_album_matches(track, candidate)))
+        delta = _duration_delta(track, candidate)
+        return (
+            guest_evidence,
+            explicit_rank,
+            deluxe_rank,
+            album_evidence,
+            exact_album,
+            int("title matches" in reasons),
+            -delta,
+        )
 
     selected = max(options, key=rank)
     return MatchDecision(original.source, "found",
@@ -465,4 +598,7 @@ def _score(track: Track, value: dict[str, object]) -> MatchCandidate:
         url=value.get("url") if isinstance(value.get("url"), str) else None,
         score=score,
         reasons=reasons,
+        content_rating=(
+            value.get("content_rating") if isinstance(value.get("content_rating"), str) else None
+        ),
     )

@@ -14,7 +14,7 @@ import httpx
 
 from music_transfer.errors import TransferError
 from music_transfer.models import Snapshot, Track
-from music_transfer.pipeline.matching import decide
+from music_transfer.pipeline.matching import MatchPreferences, decide
 from music_transfer.pipeline.pilot import ITUNES_INTERVAL_SECONDS, SearchCache, search_term
 from music_transfer.providers.apple import itunes, web
 
@@ -154,6 +154,8 @@ def run_transfer(
     limit: int | None = None,
     progress: Callable[[int, int, Counter[str]], None] | None = None,
     search_progress: Callable[[int, int], None] | None = None,
+    *,
+    preferences: MatchPreferences | None = None,
 ) -> tuple[Path, Counter[str], str | None]:
     """Transfer liked songs in chunks, recording every decision and every POST attempt."""
     storefront = _retry_read(lambda: web.probe(credentials)).storefront
@@ -260,7 +262,7 @@ def run_transfer(
                     for candidate in candidates_by_track[source_id]
                     if str(candidate["id"]) in validated
                 ]
-                decision = decide(track, candidates)
+                decision = decide(track, candidates, preferences=preferences)
                 if decision.status == "found" and decision.selected:
                     apple_id = decision.selected.id
                     if apple_id in present:

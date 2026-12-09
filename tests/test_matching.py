@@ -2,7 +2,7 @@ import unittest
 
 from music_transfer.models import Artist, ResourceRef, Track
 from music_transfer.pipeline.apply_recovery import _safe_match
-from music_transfer.pipeline.matching import decide, decide_alternative
+from music_transfer.pipeline.matching import MatchPreferences, decide, decide_alternative
 
 
 def source(title: str, artist: str, album: str, duration_ms: int, version: str | None = None):
@@ -17,7 +17,13 @@ def source(title: str, artist: str, album: str, duration_ms: int, version: str |
 
 
 def candidate(
-    song_id: str, title: str, artist: str, album: str, duration_ms: int, isrc: str | None = None
+    song_id: str,
+    title: str,
+    artist: str,
+    album: str,
+    duration_ms: int,
+    isrc: str | None = None,
+    content_rating: str | None = None,
 ):
     return {
         "id": song_id,
@@ -26,6 +32,7 @@ def candidate(
         "album": album,
         "duration_ms": duration_ms,
         "isrc": isrc,
+        "content_rating": content_rating,
     }
 
 
@@ -383,6 +390,97 @@ class MatchingTests(unittest.TestCase):
             candidate("plain", "The Way I Am", "Eminem", "Album", 250_000)
         ])
         self.assertEqual(result.status, "ambiguous")
+
+    def test_explicit_beats_clean_with_same_album_and_score(self):
+        track = source("HUMBLE.", "Kendrick Lamar", "DAMN.", 177_000)
+        result = decide(track, [
+            candidate("clean", "HUMBLE.", "Kendrick Lamar", "DAMN.", 177_000,
+                      content_rating="clean"),
+            candidate("explicit", "HUMBLE.", "Kendrick Lamar", "DAMN.", 177_000,
+                      content_rating="explicit"),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "explicit")
+
+    def test_explicit_beats_clean_even_when_clean_has_exact_album_match(self):
+        track = source("HUMBLE.", "Kendrick Lamar", "DAMN.", 177_000)
+        result = decide(track, [
+            candidate("clean", "HUMBLE.", "Kendrick Lamar", "DAMN.", 177_000,
+                      content_rating="clean"),
+            candidate("explicit_deluxe", "HUMBLE.", "Kendrick Lamar", "DAMN. (Deluxe Edition)",
+                      177_000, content_rating="explicit"),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "explicit_deluxe")
+
+    def test_deluxe_beats_standard_and_matching_base_deluxe_beats_unrelated(self):
+        track = source("Starboy", "The Weeknd", "Starboy", 230_000)
+        result = decide(track, [
+            candidate("std", "Starboy", "The Weeknd", "Starboy", 230_000,
+                      content_rating="explicit"),
+            candidate("other_deluxe", "Starboy", "The Weeknd", "Greatest Hits (Deluxe)", 230_000,
+                      content_rating="explicit"),
+            candidate("matching_deluxe", "Starboy", "The Weeknd", "Starboy (Deluxe Edition)",
+                      230_000, content_rating="explicit"),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "matching_deluxe")
+
+    def test_explicit_non_deluxe_beats_clean_deluxe(self):
+        track = source("Song", "Artist", "Album", 200_000)
+        result = decide(track, [
+            candidate("clean_deluxe", "Song", "Artist", "Album (Deluxe)", 200_000,
+                      content_rating="clean"),
+            candidate("explicit_std", "Song", "Artist", "Album", 200_000,
+                      content_rating="explicit"),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "explicit_std")
+
+    def test_title_and_album_markers_fallback_and_literal_clean_title_is_safe(self):
+        track = source("Song", "Artist", "Album", 200_000)
+        result = decide(track, [
+            candidate("clean_title", "Song (Clean)", "Artist", "Album", 200_000),
+            candidate("explicit_title", "Song (Explicit)", "Artist", "Album (Deluxe)", 200_000),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "explicit_title")
+
+        literal = source("Clean", "Taylor Swift", "1989", 271_000)
+        literal_result = decide(literal, [
+            candidate("std", "Clean", "Taylor Swift", "1989", 271_000),
+            candidate("deluxe", "Clean", "Taylor Swift", "1989 (Deluxe)", 271_000),
+        ])
+        self.assertEqual(literal_result.status, "found")
+        self.assertEqual(literal_result.selected.id, "deluxe")
+
+    def test_disabling_explicit_and_deluxe_preferences_restores_album_score_priority(self):
+        track = source("Song", "Artist", "Album", 200_000)
+        prefs = MatchPreferences(prefer_explicit=False, prefer_deluxe=False)
+        result = decide(
+            track,
+            [
+                candidate("clean_exact", "Song", "Artist", "Album", 200_000,
+                          content_rating="clean"),
+                candidate("explicit_deluxe", "Song", "Artist", "Album (Deluxe)", 200_000,
+                          content_rating="explicit"),
+            ],
+            preferences=prefs,
+        )
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "clean_exact")
+
+    def test_decide_alternative_prefers_explicit_and_deluxe(self):
+        track = source("Song", "Artist", "Album", 200_000, "Live")
+        result = decide_alternative(track, [
+            candidate("clean_std", "Song", "Artist", "Album", 200_000, content_rating="clean"),
+            candidate("explicit_std", "Song", "Artist", "Album", 200_000,
+                      content_rating="explicit"),
+            candidate("explicit_deluxe", "Song", "Artist", "Album (Deluxe)", 200_000,
+                      content_rating="explicit"),
+        ])
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.selected.id, "explicit_deluxe")
 
 
 if __name__ == "__main__":

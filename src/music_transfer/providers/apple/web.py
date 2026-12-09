@@ -171,6 +171,7 @@ def search_songs(
             "album": value["attributes"].get("albumName"),
             "duration_ms": value["attributes"].get("durationInMillis"),
             "isrc": value["attributes"].get("isrc"),
+            "content_rating": value["attributes"].get("contentRating"),
             "url": value["attributes"].get("url"),
         }
         for value in values
@@ -201,6 +202,7 @@ def lookup_songs(
                         "album": value["attributes"].get("albumName"),
                         "duration_ms": value["attributes"].get("durationInMillis"),
                         "isrc": value["attributes"].get("isrc"),
+                        "content_rating": value["attributes"].get("contentRating"),
                         "url": value["attributes"].get("url"),
                     }
                     for value in values
@@ -233,6 +235,46 @@ def add_songs_to_library(credentials: AppleWebCredentials, ids: list[str]) -> No
         ) from None
     except httpx.HTTPError:
         raise TransferError("Связь с Apple Music прервалась при добавлении; исход неизвестен.") from None
+
+
+def create_library_playlist(
+    credentials: AppleWebCredentials,
+    name: str,
+    ids: list[str],
+    description: str | None = None,
+) -> str:
+    """Create a playlist with ordered catalog songs in one non-retried POST."""
+    attributes = {"name": name}
+    if description:
+        attributes["description"] = description
+    payload = {
+        "attributes": attributes,
+        "relationships": {"tracks": {"data": [
+            {"id": song_id, "type": "songs"} for song_id in ids
+        ]}},
+    }
+    try:
+        with httpx.Client(headers=credentials.headers(), timeout=60.0) as client:
+            response = client.post(f"{AMP_API}/v1/me/library/playlists", json=payload)
+            response.raise_for_status()
+            if response.status_code != 201:
+                raise TransferError(
+                    f"Apple Music вернул неожиданный HTTP {response.status_code} "
+                    "при создании плейлиста; проверьте результат в Apple Music."
+                )
+            playlist_id = response.json()["data"][0]["id"]
+            if not isinstance(playlist_id, str) or not playlist_id:
+                raise ValueError("invalid playlist ID")
+            return playlist_id
+    except httpx.HTTPStatusError as error:
+        raise TransferError(
+            f"Apple Music вернул HTTP {error.response.status_code} при создании плейлиста."
+        ) from None
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+        raise TransferError(
+            "Ошибка связи или ответа Apple Music при создании плейлиста; исход неизвестен. "
+            "Проверьте результат в Apple Music."
+        ) from None
 
 
 def library_catalog_ids(credentials: AppleWebCredentials) -> set[str]:

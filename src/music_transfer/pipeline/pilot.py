@@ -13,7 +13,7 @@ import httpx
 
 from music_transfer.errors import TransferError
 from music_transfer.models import Playlist, Snapshot, Track
-from music_transfer.pipeline.matching import decide
+from music_transfer.pipeline.matching import DEFAULT_PREFERENCES, MatchPreferences, decide
 from music_transfer.providers.apple import itunes, web
 
 ITUNES_INTERVAL_SECONDS = 3.2  # Apple's published guidance is approximately 20 calls/minute.
@@ -156,6 +156,37 @@ def prefetch_itunes(
     return candidates_by_track, calls, hits
 
 
+def refresh_missing_content_ratings(
+    candidate_lists: list[list[dict[str, object]]],
+    cache: SearchCache,
+    credentials: web.AppleWebCredentials,
+    storefront: str,
+    freshly_fetched: set[str] | None = None,
+) -> dict[str, dict[str, object]]:
+    """Backfill Apple contentRating for cached multi-candidate tracks."""
+    skip = freshly_fetched or set()
+    ids_to_refresh = list(
+        dict.fromkeys(
+            str(song["id"])
+            for candidates in candidate_lists
+            if len(candidates) >= 2
+            for song in candidates
+            if "content_rating" not in song and str(song["id"]) not in skip
+        )
+    )
+    updated: dict[str, dict[str, object]] = {}
+    last_lookup: float | None = None
+    for start in range(0, len(ids_to_refresh), 300):
+        if last_lookup is not None:
+            time.sleep(max(0.0, APPLE_LOOKUP_INTERVAL_SECONDS - (time.monotonic() - last_lookup)))
+        batch = ids_to_refresh[start : start + 300]
+        last_lookup = time.monotonic()
+        songs = web.lookup_songs(credentials, storefront, batch)
+        cache.put_apple_lookups(storefront, batch, songs)
+        updated.update({str(song["id"]): song for song in songs})
+    return updated
+
+
 def run_pilot(
     snapshot: Snapshot,
     playlist: Playlist,
@@ -163,6 +194,8 @@ def run_pilot(
     cache_path: Path,
     limit: int = 10,
     progress: Callable[[int, int], None] | None = None,
+    *,
+    preferences: MatchPreferences | None = None,
 ) -> dict[str, object]:
     """Search iTunes and validate candidates in one Apple catalog batch.
 
@@ -209,6 +242,20 @@ def run_pilot(
             cache.put_apple_lookups(storefront, batch, songs)
             validated.update({str(song["id"]): song for song in songs})
             apple_lookup_calls += 1
+        if (preferences or DEFAULT_PREFERENCES).prefer_explicit:
+            track_candidates = [
+                [
+                    validated[str(candidate["id"])]
+                    for candidate in itunes_candidates[track.ref.id]
+                    if str(candidate["id"]) in validated
+                ]
+                for track in tracks
+            ]
+            validated.update(
+                refresh_missing_content_ratings(
+                    track_candidates, cache, credentials, storefront, set(missing_ids)
+                )
+            )
     finally:
         cache.close()
     decisions = {}
@@ -218,7 +265,7 @@ def run_pilot(
             for candidate in itunes_candidates[track.ref.id]
             if str(candidate["id"]) in validated
         ]
-        decision = decide(track, candidates).as_dict()
+        decision = decide(track, candidates, preferences=preferences).as_dict()
         if not candidates:
             decision["status"] = "unresolved"
             decision["reason"] = "No iTunes candidate confirmed in Apple; text search deferred"
@@ -342,8 +389,10 @@ def render_report(report: dict[str, object]) -> str:
         source_name = f"{' / '.join(source['artists'])} — {source['title']}"
         if source.get("version"):
             source_name += f" ({source['version']})"
+        rating = str(candidate.get("content_rating") or "").casefold() if candidate else ""
+        rating_tag = " [E]" if rating == "explicit" else " [Clean]" if rating == "clean" else ""
         candidate_name = (
-            f"{candidate['artist']} — {candidate['title']} (`{candidate['id']}`)"
+            f"{candidate['artist']} — {candidate['title']} (`{candidate['id']}`){rating_tag}"
             if candidate
             else ""
         )

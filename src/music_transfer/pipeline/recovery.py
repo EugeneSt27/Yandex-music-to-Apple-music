@@ -11,7 +11,7 @@ from pathlib import Path
 from music_transfer.errors import TransferError
 from music_transfer.models import Snapshot, Track
 from music_transfer.pipeline.importing import _retry_read
-from music_transfer.pipeline.matching import decide
+from music_transfer.pipeline.matching import MatchPreferences, decide
 from music_transfer.pipeline.pilot import SearchCache, search_term
 from music_transfer.providers.apple import web
 
@@ -70,6 +70,7 @@ def run_recovery(
     progress: Callable[[int, int, Counter[str]], None] | None = None,
     *,
     status: str = "unresolved",
+    preferences: MatchPreferences | None = None,
 ) -> tuple[Path, Counter[str]]:
     """Search the Apple Music catalog for songs with the selected journal status.
 
@@ -121,7 +122,7 @@ def run_recovery(
                         songs_by_id[str(song["id"])] = song
                 songs_by_id.update({str(song["id"]): song for song in direct})
                 songs = list(songs_by_id.values())
-                decision = decide(track, songs)
+                decision = decide(track, songs, preferences=preferences)
                 best = decision.selected or (
                     decision.candidates[0] if decision.candidates else None
                 )

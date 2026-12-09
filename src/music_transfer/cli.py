@@ -12,12 +12,14 @@ from music_transfer.pipeline.export import load_snapshot, save_snapshot
 from music_transfer.pipeline.importing import run_transfer
 from music_transfer.pipeline.manual_apply import apply_manual_review
 from music_transfer.pipeline.manual_checklist import build_manual_checklist
+from music_transfer.pipeline.matching import MatchPreferences
 from music_transfer.pipeline.pilot import (
     run_pilot,
     save_report,
     save_report_markdown,
     select_playlist,
 )
+from music_transfer.pipeline.playlists import select_named_playlist, transfer_playlist
 from music_transfer.pipeline.recovery import run_recovery
 from music_transfer.pipeline.review import build_review
 from music_transfer.pipeline.sample import QUOTAS, select_sample
@@ -142,6 +144,142 @@ def probe_apple() -> None:
         raise typer.Exit(1) from None
 
 
+def playlist_snapshot(path: Path | None):
+    if path is None:
+        snapshots = list(Settings().data_dir.glob("yandex-*.json"))
+        if not snapshots:
+            raise TransferError("Снимок Яндекса не найден; выполните export-yandex.")
+        path = max(snapshots, key=lambda item: item.stat().st_mtime)
+    return load_snapshot(path)
+
+
+@app.command()
+def list_playlists(
+    snapshot: Annotated[
+        Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
+    ] = None,
+) -> None:
+    """Показать названия, ID и размеры плейлистов в снимке Яндекса."""
+    try:
+        source = playlist_snapshot(snapshot)
+        typer.echo(f"Снимок от {source.captured_at.isoformat()}; для обновления: export-yandex.")
+        for playlist in source.playlists:
+            typer.echo(f"{playlist.name}\tID: {playlist.ref.id}\tтреков: {len(playlist.tracks)}")
+        if not source.playlists:
+            typer.echo("В снимке нет плейлистов.")
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+def _match_preferences(
+    settings: Settings, prefer_explicit: bool | None, prefer_deluxe: bool | None
+) -> MatchPreferences:
+    return MatchPreferences(
+        prefer_explicit=settings.prefer_explicit if prefer_explicit is None else prefer_explicit,
+        prefer_deluxe=settings.prefer_deluxe if prefer_deluxe is None else prefer_deluxe,
+    )
+
+
+@app.command("transfer-playlist")
+def transfer_playlist_cmd(
+    name: Annotated[str | None, typer.Option(help="Полное название без учёта регистра.")] = None,
+    playlist_id: Annotated[
+        str | None, typer.Option(help="ID вместо названия, если названия повторяются.")
+    ] = None,
+    snapshot: Annotated[
+        Path | None, typer.Option(help="JSON-снимок Яндекса; по умолчанию последний.")
+    ] = None,
+    execute: Annotated[bool, typer.Option(help="Создать плейлист в Apple Music.")] = False,
+    thorough: Annotated[
+        bool | None,
+        typer.Option(
+            "--thorough/--no-thorough",
+            help="Полный поиск вариантов и проверка каталога (по умолчанию из настроек).",
+        ),
+    ] = None,
+    allow_alternates: Annotated[
+        bool | None,
+        typer.Option(
+            "--allow-alternates/--no-allow-alternates",
+            help="Принять другую версию песни того же исполнителя.",
+        ),
+    ] = None,
+    deep_search: Annotated[
+        bool | None,
+        typer.Option(
+            "--deep-search/--no-deep-search",
+            help="Расширить прямой поиск в каталоге Apple.",
+        ),
+    ] = None,
+    prefer_explicit: Annotated[
+        bool | None,
+        typer.Option(
+            "--prefer-explicit/--no-prefer-explicit",
+            help="Предпочитать версию без цензуры (Explicit / E).",
+        ),
+    ] = None,
+    prefer_deluxe: Annotated[
+        bool | None,
+        typer.Option(
+            "--prefer-deluxe/--no-prefer-deluxe",
+            help="Предпочитать треки из Deluxe-издания альбома.",
+        ),
+    ] = None,
+) -> None:
+    """Перенести отдельный плейлист по названию; без --execute только отчёт."""
+    try:
+        settings = Settings.load()
+        source = playlist_snapshot(snapshot)
+        playlist = select_named_playlist(source, name, playlist_id)
+        credentials = load_credentials()
+        if not credentials:
+            raise TransferError("Сначала выполните auth-apple.")
+        use_thorough = settings.playlist_thorough if thorough is None else thorough
+        use_alternates = (
+            (settings.playlist_allow_alternates if allow_alternates is None else allow_alternates)
+            if use_thorough
+            else False
+        )
+        use_deep = (
+            (settings.playlist_deep_search if deep_search is None else deep_search)
+            if use_thorough
+            else False
+        )
+        preferences = _match_preferences(settings, prefer_explicit, prefer_deluxe)
+        typer.echo(f"Плейлист «{playlist.name}»: {len(playlist.tracks)} позиций.")
+        output, apple_id = transfer_playlist(
+            source,
+            playlist,
+            credentials,
+            settings.data_dir,
+            execute,
+            lambda completed, total: typer.echo(f"Поиск совпадений: {completed}/{total}"),
+            thorough=use_thorough,
+            allow_alternates=use_alternates,
+            deep_search=use_deep,
+            preferences=preferences,
+            discovery_progress=lambda completed, total, requests: typer.echo(
+                f"Расширенный поиск: {completed}/{total}; новых запросов iTunes: {requests}"
+            ),
+            verification_progress=lambda completed, total, available: typer.echo(
+                f"Проверка каталога: {completed}/{total}; доступны {available}"
+            ),
+            deep_progress=lambda completed, total, requests: typer.echo(
+                f"Глубокий поиск Apple: {completed}/{total}; новых запросов: {requests}"
+            ),
+        )
+        typer.echo(f"Отчёт о совпадениях и пропусках: {output.resolve()}")
+        typer.echo(f"Для просмотра: {output.with_suffix('.md').resolve()}")
+        if apple_id:
+            typer.echo(f"Плейлист создан ранее или в этом запуске. ID Apple: {apple_id}")
+        else:
+            typer.echo("Предварительный просмотр. Для создания повторите команду с --execute.")
+    except (TransferError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
 @app.command()
 def match_playlist(
     snapshot: Annotated[
@@ -151,10 +289,19 @@ def match_playlist(
         str | None, typer.Option(help="ID плейлиста; по умолчанию короткий собственный.")
     ] = None,
     limit: Annotated[int, typer.Option(min=1, max=100, help="Число первых позиций.")] = 10,
+    prefer_explicit: Annotated[
+        bool | None,
+        typer.Option("--prefer-explicit/--no-prefer-explicit", help="Предпочитать версию Explicit (E)."),
+    ] = None,
+    prefer_deluxe: Annotated[
+        bool | None,
+        typer.Option("--prefer-deluxe/--no-prefer-deluxe", help="Предпочитать Deluxe-альбом."),
+    ] = None,
 ) -> None:
     """Проверить совпадения без изменения медиатеки Apple Music."""
     try:
-        data_dir = Settings().data_dir
+        settings = Settings.load()
+        data_dir = settings.data_dir
         if snapshot is None:
             snapshots = list(data_dir.glob("yandex-*.json"))
             if not snapshots:
@@ -166,7 +313,14 @@ def match_playlist(
         if not credentials:
             raise TransferError("Сначала выполните auth-apple.")
         typer.echo(f"Проверка плейлиста «{playlist.name}»: до {limit} позиций.")
-        report = run_pilot(source, playlist, credentials, data_dir / "search-cache.sqlite", limit)
+        report = run_pilot(
+            source,
+            playlist,
+            credentials,
+            data_dir / "search-cache.sqlite",
+            limit,
+            preferences=_match_preferences(settings, prefer_explicit, prefer_deluxe),
+        )
         report_path = data_dir / "match-pilot.json"
         save_report(report, report_path)
         markdown_path = report_path.with_suffix(".md")
@@ -192,7 +346,8 @@ def match_sample(
 ) -> None:
     """Проверить смешанную диагностическую выборку из 40 треков без записи в Apple."""
     try:
-        data_dir = Settings().data_dir
+        settings = Settings.load()
+        data_dir = settings.data_dir
         if snapshot is None:
             snapshots = list(data_dir.glob("yandex-*.json"))
             if not snapshots:
@@ -216,6 +371,7 @@ def match_sample(
             data_dir / "search-cache.sqlite",
             40,
             progress,
+            preferences=_match_preferences(settings, None, None),
         )
         report["sample_groups"] = selection.groups
         report["sample_quotas"] = QUOTAS
@@ -252,10 +408,19 @@ def transfer_songs(
     deep_search: Annotated[
         bool, typer.Option(help="Расширить прямой поиск в каталоге Apple; только с --thorough.")
     ] = False,
+    prefer_explicit: Annotated[
+        bool | None,
+        typer.Option("--prefer-explicit/--no-prefer-explicit", help="Предпочитать версию Explicit (E)."),
+    ] = None,
+    prefer_deluxe: Annotated[
+        bool | None,
+        typer.Option("--prefer-deluxe/--no-prefer-deluxe", help="Предпочитать Deluxe-альбом."),
+    ] = None,
 ) -> None:
     """Перенести любимые песни; пропуски и ошибки записать в CSV."""
     try:
-        data_dir = Settings().data_dir
+        settings = Settings.load()
+        data_dir = settings.data_dir
         if snapshot is None:
             snapshots = list(data_dir.glob("yandex-*.json"))
             if not snapshots:
@@ -272,6 +437,7 @@ def transfer_songs(
             raise TransferError("--allow-alternates используется только с --thorough.")
         if deep_search and not thorough:
             raise TransferError("--deep-search используется только с --thorough.")
+        preferences = _match_preferences(settings, prefer_explicit, prefer_deluxe)
         typer.echo(f"Перенос любимых песен: {len(source.liked_tracks)} в снимке.")
 
         if thorough:
@@ -298,6 +464,7 @@ def transfer_songs(
                 deep_progress=lambda completed, total, requests: typer.echo(
                     f"Глубокий поиск Apple: {completed}/{total}; новых запросов: {requests}"
                 ),
+                preferences=preferences,
             )
             typer.echo(
                 f"Расширенный проход завершён. Запросов iTunes: {counts['itunes_requests']}; "
@@ -324,6 +491,7 @@ def transfer_songs(
             limit,
             progress,
             lambda completed, total: typer.echo(f"Поиск совпадений: {completed}/{total}"),
+            preferences=preferences,
         )
         typer.echo(f"Подтверждено в Apple Music: {counts['added']}.")
         typer.echo(f"Не добавлено или не подтверждено: {output.resolve()}")
@@ -350,7 +518,8 @@ def retry_missing(
 ) -> None:
     """Повторно поискать пропущенные песни без добавления в Apple Music."""
     try:
-        data_dir = Settings().data_dir
+        settings = Settings.load()
+        data_dir = settings.data_dir
         if snapshot is None:
             snapshots = list(data_dir.glob("yandex-*.json"))
             if not snapshots:
@@ -378,6 +547,7 @@ def retry_missing(
             limit,
             progress,
             status="ambiguous" if only_ambiguous else "unresolved",
+            preferences=_match_preferences(settings, None, None),
         )
         typer.echo(f"Кандидаты: {output.resolve()}")
         typer.echo(f"Итог: {dict(counts)}. Библиотека Apple Music не изменена.")
@@ -401,10 +571,19 @@ def apply_recovery_matches(
     recheck_all: Annotated[
         bool, typer.Option(help="Заново оценить все текущие пропуски из отчёта по новым правилам.")
     ] = False,
+    prefer_explicit: Annotated[
+        bool | None,
+        typer.Option("--prefer-explicit/--no-prefer-explicit", help="Предпочитать версию Explicit (E)."),
+    ] = None,
+    prefer_deluxe: Annotated[
+        bool | None,
+        typer.Option("--prefer-deluxe/--no-prefer-deluxe", help="Предпочитать Deluxe-альбом."),
+    ] = None,
 ) -> None:
     """Проверить повторный поиск и добавить только безопасные совпадения."""
     try:
-        data_dir = Settings().data_dir
+        settings = Settings.load()
+        data_dir = settings.data_dir
         if snapshot is None:
             snapshots = list(data_dir.glob("yandex-*.json"))
             if not snapshots:
@@ -432,6 +611,7 @@ def apply_recovery_matches(
             execute=execute,
             limit=limit,
             recheck_all=recheck_all,
+            preferences=_match_preferences(settings, prefer_explicit, prefer_deluxe),
             progress=progress if execute else None,
         )
         typer.echo(
